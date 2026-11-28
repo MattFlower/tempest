@@ -234,7 +234,7 @@ export function App() {
         <div className="flex-1 min-w-0 relative">
           <div
             className={`absolute inset-0 flex ${
-              appOverlayActive ? "opacity-0 pointer-events-none" : "opacity-100"
+              appOverlayActive ? "-z-10 opacity-0 pointer-events-none" : "opacity-100"
             }`}
           >
             {/* Sidebar */}
@@ -277,7 +277,7 @@ export function App() {
                     className={`absolute inset-0 ${
                       wsPath === selectedWorkspacePath
                         ? "opacity-100"
-                        : "opacity-0 pointer-events-none"
+                        : "-z-10 opacity-0 pointer-events-none"
                     }`}
                   >
                     <WorkspaceDetail

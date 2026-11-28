@@ -343,4 +343,81 @@ describe("attachAutoMask lifecycle", () => {
       detach();
     }
   });
+
+  test("does not enable passthrough for a pointer-events:none covering wrapper unless an interactive child is present", () => {
+    const webview = new FakeWebview(r(240, 110, 900, 650));
+    const detach = attachAutoMask(webview as unknown as AutoMaskWebview, "browser-6");
+
+    const inertHost = new FakeElement("DIV", r(0, 0, 1200, 800), {
+      position: "fixed",
+      pointerEvents: "none",
+    });
+    const passiveToast = new FakeElement("DIV", r(500, 700, 200, 40), {
+      backgroundColor: "rgb(58, 58, 58)",
+      pointerEvents: "none",
+    });
+    const interactivePopup = new FakeElement("DIV", r(400, 300, 200, 120), {
+      backgroundColor: "rgb(58, 58, 58)",
+      pointerEvents: "auto",
+    });
+    const neighboringPopup = new FakeElement("DIV", r(20, 200, 180, 120), {
+      backgroundColor: "rgb(58, 58, 58)",
+      pointerEvents: "auto",
+    });
+
+    try {
+      // Idle pointer-events:none full-viewport host (e.g. Monaco hover host).
+      emitChildList([inertHost], []);
+      expect(webview.passthroughEnabled).toBe(false);
+
+      // Decorative pointer-events:none child inside it is masked, but leaves browser clickable.
+      inertHost.children.push(passiveToast);
+      emitChildList([passiveToast], []);
+      expect(passiveToast.getAttribute(MASK_ATTRIBUTE)).toBe("browser-6");
+      expect(webview.passthroughEnabled).toBe(false);
+
+      // Interactive overlapping child inside it enables passthrough so clicks reach the popup.
+      inertHost.children.push(interactivePopup);
+      emitChildList([interactivePopup], []);
+      expect(interactivePopup.getAttribute(MASK_ATTRIBUTE)).toBe("browser-6");
+      expect(webview.passthroughEnabled).toBe(true);
+
+      // Interactive non-overlapping child under a fixed host also enables passthrough
+      // so clicking the browser dismisses the popup in a neighbouring pane.
+      inertHost.children = [passiveToast, neighboringPopup];
+      emitChildList([neighboringPopup], [interactivePopup]);
+      expect(neighboringPopup.getAttribute(MASK_ATTRIBUTE)).toBeNull();
+      expect(webview.passthroughEnabled).toBe(true);
+
+      // Removing the interactive child restores browser interactivity.
+      inertHost.children = [passiveToast];
+      emitChildList([], [neighboringPopup]);
+      expect(webview.passthroughEnabled).toBe(false);
+    } finally {
+      emitChildList([], [inertHost, passiveToast, interactivePopup, neighboringPopup]);
+      detach();
+    }
+  });
+
+  test("keeps passthrough enabled for an interactive covering backdrop with no background", () => {
+    const webview = new FakeWebview(r(240, 110, 900, 650));
+    const detach = attachAutoMask(webview as unknown as AutoMaskWebview, "browser-7");
+
+    // Transparent full-viewport click-outside backdrop (default pointer-events: auto).
+    const backdrop = new FakeElement("DIV", r(0, 0, 1200, 800), {
+      position: "fixed",
+      pointerEvents: "auto",
+    });
+
+    try {
+      emitChildList([backdrop], []);
+      expect(webview.passthroughEnabled).toBe(true);
+
+      emitChildList([], [backdrop]);
+      expect(webview.passthroughEnabled).toBe(false);
+    } finally {
+      emitChildList([], [backdrop]);
+      detach();
+    }
+  });
 });

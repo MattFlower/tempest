@@ -120,7 +120,7 @@ export function RunPaneTerminal({ workspacePath, tab, isActive }: RunPaneTermina
 
   return (
     <div
-      className={`absolute inset-0 ${isActive ? "opacity-100" : "opacity-0 pointer-events-none"}`}
+      className={`absolute inset-0 ${isActive ? "opacity-100" : "-z-10 opacity-0 pointer-events-none"}`}
     >
       <div ref={containerRef} className="h-full w-full" />
     </div>

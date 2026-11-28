@@ -23,24 +23,38 @@ export function PaneDropZone({ paneId, tabCount }: PaneDropZoneProps) {
   const [activeSide, setActiveSide] = useState<DropSide>(null);
 
   // Safety net: reset drag state when drag ends abnormally (Escape, window
-  // blur, Cmd+Tab, Mission Control, mouse released outside window, etc.).
+  // blur, Cmd+Tab, Mission Control, mouse released outside window, or a
+  // dropped dragend event in WKWebView). Omit `mouseup` in case WKWebView
+  // dispatches it before `drop`; `pointerdown`/`mousedown` still clear any
+  // stuck overlay on the user's very next click.
   useEffect(() => {
     if (!dragActive) return;
 
     const resetDrag = () => {
+      setActiveSide(null);
       const store = useStore.getState();
-      store.setTabDragActive(false);
-      store.setFileTreeDragActive(false);
+      if (store.isTabDragActive) store.setTabDragActive(false);
+      if (store.isFileTreeDragActive) store.setFileTreeDragActive(false);
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") resetDrag();
     };
 
     document.addEventListener("dragend", resetDrag, true);
     window.addEventListener("blur", resetDrag);
     document.addEventListener("visibilitychange", resetDrag);
+    window.addEventListener("pointerdown", resetDrag, true);
+    window.addEventListener("mousedown", resetDrag, true);
+    window.addEventListener("keydown", handleKeyDown, true);
 
     return () => {
       document.removeEventListener("dragend", resetDrag, true);
       window.removeEventListener("blur", resetDrag);
       document.removeEventListener("visibilitychange", resetDrag);
+      window.removeEventListener("pointerdown", resetDrag, true);
+      window.removeEventListener("mousedown", resetDrag, true);
+      window.removeEventListener("keydown", handleKeyDown, true);
     };
   }, [dragActive]);
 

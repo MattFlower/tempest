@@ -61,6 +61,9 @@ export function TabButton({ tab, paneId, isSelected }: TabButtonProps) {
   };
 
   const handleSelect = () => {
+    const store = useStore.getState();
+    if (store.isTabDragActive) store.setTabDragActive(false);
+    if (store.isFileTreeDragActive) store.setFileTreeDragActive(false);
     selectTab(paneId, tab.id);
   };
 

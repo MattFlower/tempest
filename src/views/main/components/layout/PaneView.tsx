@@ -1,4 +1,4 @@
-import { memo, useCallback } from "react";
+import { memo, useCallback, useMemo } from "react";
 import { PaneTabKind, EditorType } from "../../../../shared/ipc-types";
 import type { Pane, PaneTab } from "../../models/pane-node";
 import { useStore } from "../../state/store";
@@ -127,6 +127,17 @@ export const PaneView = memo(function PaneView({ pane, workspacePath, isVisible 
     setFocusedPaneId(pane.id);
   }, [pane.id, setFocusedPaneId]);
 
+  // Keep content wrappers in a stable DOM order (sorted by immutable tab.id)
+  // regardless of TabBar reordering. All tab layers are `absolute inset-0`
+  // stacked overlays so DOM order has no visual effect, whereas reordering DOM
+  // nodes calls insertBefore(), which disconnects/reconnects <electrobun-webview>
+  // (tearing down the native view and spawning a rogue 100×100 webview at 0,0
+  // when hidden) and resets scroll positions in mounted tabs.
+  const stableTabs = useMemo(
+    () => [...pane.tabs].sort((a, b) => a.id.localeCompare(b.id)),
+    [pane.tabs],
+  );
+
   return (
     <div
       className={`
@@ -145,13 +156,13 @@ export const PaneView = memo(function PaneView({ pane, workspacePath, isVisible 
       {/* Content area — ZStack with opacity pattern */}
       <div className="relative flex-1 overflow-hidden">
         <PaneDropZone paneId={pane.id} tabCount={pane.tabs.length} />
-        {pane.tabs.map((tab) => (
+        {stableTabs.map((tab) => (
           <div
             key={tab.id}
             className={`absolute inset-0 ${
               tab.id === pane.selectedTabId
                 ? "opacity-100"
-                : "opacity-0 pointer-events-none"
+                : "-z-10 opacity-0 pointer-events-none"
             }`}
           >
             <TabContent

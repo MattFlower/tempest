@@ -92,7 +92,7 @@ jobs:
         run: ditto -c -k --keepParent "$APP_PATH" Tempest.zip
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Tempest
           path: |

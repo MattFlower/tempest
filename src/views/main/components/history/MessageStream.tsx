@@ -12,6 +12,13 @@ import { resumeSessionInNewTab } from "../../state/actions";
 import { api } from "../../state/rpc-client";
 import type { HistoryProvider } from "./SessionList";
 
+const PROVIDER_LABELS: Record<HistoryProvider, string> = {
+  claude: "Claude",
+  pi: "Pi",
+  codex: "Codex",
+  antigravity: "Antigravity",
+};
+
 interface MessageStreamProps {
   messages: SessionMessage[];
   summary: SessionSummary;
@@ -194,6 +201,20 @@ export function MessageStream({ messages, summary, searchQuery, provider }: Mess
           console.error("[codex] resolveCodexSessionId failed:", err);
         }
       })();
+    } else if (provider === "antigravity") {
+      // agy resumes by conversation UUID (the transcript's brain/<id> dir).
+      void (async () => {
+        try {
+          const { conversationId } = await api.resolveAntigravitySessionId(summary.filePath);
+          if (conversationId) {
+            resumeSessionInNewTab("antigravity", conversationId);
+          } else {
+            console.warn(`[antigravity] Could not resolve conversation id for ${summary.filePath}`);
+          }
+        } catch (err) {
+          console.error("[antigravity] resolveAntigravitySessionId failed:", err);
+        }
+      })();
     } else {
       // Pi consumes the absolute .jsonl path via --session <path>.
       resumeSessionInNewTab("pi", summary.filePath);
@@ -283,7 +304,7 @@ export function MessageStream({ messages, summary, searchQuery, provider }: Mess
                 backgroundColor: "var(--ctp-blue)",
                 color: "white",
               }}
-              title={`Open this session in a new ${provider === "claude" ? "Claude" : provider === "codex" ? "Codex" : "Pi"} tab`}
+              title={`Open this session in a new ${PROVIDER_LABELS[provider]} tab`}
             >
               Resume in new tab
             </button>
@@ -495,6 +516,15 @@ function AssistantMessage({
             <path fill="#fff" d="M517.36 400 H634.72 V634.72 H517.36 Z" />
           </svg>
         </div>
+      ) : provider === "antigravity" ? (
+        <div
+          className="w-5 h-5 rounded flex items-center justify-center flex-shrink-0 mt-0.5"
+          style={{ backgroundColor: "#1e2a3a" }}
+        >
+          <span className="text-[10px] font-semibold" style={{ color: "#89dceb" }}>
+            {"A"}
+          </span>
+        </div>
       ) : provider === "codex" ? (
         <div
           className="w-5 h-5 rounded flex items-center justify-center flex-shrink-0 mt-0.5"
@@ -521,7 +551,7 @@ function AssistantMessage({
             className="text-[11px] font-semibold"
             style={{ color: "var(--ctp-subtext0)" }}
           >
-            {provider === "pi" ? "PI" : provider === "codex" ? "CODEX" : "CLAUDE"}
+            {PROVIDER_LABELS[provider].toUpperCase()}
           </span>
           {msg.timestamp && (
             <span

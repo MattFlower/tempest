@@ -2,7 +2,7 @@
 
 ![Tempest workspace: Monaco editor with LSP diagnostics, a Claude Code tab streaming a response, and the Workspaces sidebar](website/static/hero-workspace.webp)
 
-A native macOS workspace for developers working alongside AI coding agents. Tempest puts your terminal, editor, browser, language servers, and Git/Jujutsu tools in a single window -- and treats Claude, Codex, and Pi as first-class tabs with session resume, activity indicators, history search, and inline diff context. Built with [Electrobun](https://electrobun.dev/) (Bun + native WebView).
+A native macOS workspace for developers working alongside AI coding agents. Tempest puts your terminal, editor, browser, language servers, and Git/Jujutsu tools in a single window -- and treats Claude, Codex, Pi, and Antigravity as first-class tabs with session resume, activity indicators, history search, and inline diff context. Built with [Electrobun](https://electrobun.dev/) (Bun + native WebView).
 
 ## Install
 
@@ -23,10 +23,10 @@ Grab the latest `Tempest.dmg` or `Tempest.zip` from the [GitHub Releases](https:
 
 ![Three agents -- Claude, Codex, and Pi -- running side by side as Tempest tabs](website/static/agents-three-up.webp)
 
-- **Three agents, one window** -- Claude Code, OpenAI Codex, and Pi all run as native tabs. Launch from the `+` menu, command palette, or split toolbar.
-- **Auto-resume** -- Tempest reattaches each agent to its prior session on restart (PID/hook for Claude, session-id watcher for Codex, hook socket for Pi).
+- **Four agents, one window** -- Claude Code, OpenAI Codex, Pi, and Google Antigravity (`agy`) all run as native tabs. Launch from the `+` menu, command palette, or split toolbar.
+- **Auto-resume** -- Tempest reattaches each agent to its prior session on restart (PID/hook for Claude, session-id watcher for Codex, hook socket for Pi, conversation id from hooks for Antigravity).
 - **Activity indicators** -- Per-workspace dots show whether an agent is *Working*, *Needs Input*, or *Idle* so you know when to come back.
-- **Chat history viewer** -- List, full-text search (ripgrep), and view past sessions across Claude / Codex / Pi. "Resume in new tab" relaunches any session in place.
+- **Chat history viewer** -- List, full-text search (ripgrep), and view past sessions across Claude / Codex / Pi / Antigravity. "Resume in new tab" relaunches any session in place.
 
 ![Chat history viewer searching past sessions across Claude, Codex, and Pi](website/static/history-viewer.webp)
 

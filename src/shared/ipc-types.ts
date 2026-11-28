@@ -40,6 +40,7 @@ export enum PaneTabKind {
   Claude = "claude",
   Pi = "pi",
   Codex = "codex",
+  Antigravity = "antigravity",
   Shell = "shell",
   Browser = "browser",
   HistoryViewer = "historyViewer",
@@ -56,6 +57,7 @@ export const DEFAULT_WORKSPACE_PANE_KINDS = [
   PaneTabKind.Claude,
   PaneTabKind.Pi,
   PaneTabKind.Codex,
+  PaneTabKind.Antigravity,
   PaneTabKind.Shell,
   PaneTabKind.Browser,
   PaneTabKind.HistoryViewer,
@@ -218,11 +220,14 @@ export interface AppConfig {
   ghPath?: string;
   piPath?: string;
   codexPath?: string;
+  antigravityPath?: string; // Path to the Antigravity CLI (`agy`).
   claudeArgs: string[];
   piArgs?: string[];
   codexArgs?: string[];
+  antigravityArgs?: string[];
   piEnvVarNames?: string[]; // Names of env vars passed to Pi at launch; values live in the macOS Keychain.
   codexEnvVarNames?: string[]; // Names of env vars passed to Codex at launch; values live in the macOS Keychain.
+  antigravityEnvVarNames?: string[]; // Names of env vars passed to Antigravity (agy) at launch; values live in the macOS Keychain.
   editor?: string; // e.g. "nvim", "hx", "vim", "code". Defaults to "nvim".
   defaultPaneKind?: DefaultWorkspacePaneKind; // Pane type for new workspaces with no saved layout. Defaults to Claude.
   monacoVimMode?: boolean; // Enable vim keybindings in Monaco editor. Defaults to false.
@@ -257,6 +262,8 @@ export interface HookEvent {
   cwd?: string;
   transcriptPath?: string;
   toolName?: string;
+  /** Set by agents whose hook payload names its source (e.g. "antigravity"). */
+  agent?: string;
 }
 
 // --- Progress View ---
@@ -311,7 +318,7 @@ export interface WorkspaceProgressInfo {
 
 // --- Scheduled Work ---
 
-export type ScheduledAgent = "claude" | "pi" | "codex";
+export type ScheduledAgent = "claude" | "pi" | "codex" | "antigravity";
 
 export type ScheduledTaskSchedule =
   | { type: "once"; runAt: string }
@@ -504,9 +511,13 @@ export interface BinaryStatus {
   claude: boolean;
   gh: boolean;
   codex: boolean;
+  agy: boolean;
 }
 
 // --- History ---
+
+/** Coding agents whose on-disk session history Tempest can read. */
+export type HistoryProviderId = "claude" | "pi" | "codex" | "antigravity";
 
 export interface SessionSummary {
   filePath: string;

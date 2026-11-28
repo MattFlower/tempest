@@ -24,7 +24,7 @@ export interface PaneTab {
   editorType?: EditorType;
   imageFilePath?: string;
   diffScope?: DiffScope;
-  resume?: boolean; // Transient: continue most recent session (Claude `-c`, Pi `--continue`, Codex `resume --last`). Not persisted.
+  resume?: boolean; // Transient: continue most recent session (Claude `-c`, Pi `--continue`, Codex `resume --last`, Antigravity `--continue`). Not persisted.
   progressState?: ProgressState;
   progressValue?: number; // 0-100
   shellCwd?: string; // Current working directory (tracked via OSC 7)
@@ -156,6 +156,7 @@ export function fromNodeState(state: PaneNodeState): PaneNode {
         terminalId:
           kind === PaneTabKind.Claude || kind === PaneTabKind.Shell ||
           kind === PaneTabKind.Pi || kind === PaneTabKind.Codex ||
+          kind === PaneTabKind.Antigravity ||
           (kind === PaneTabKind.Editor && ts.editorType !== EditorType.Monaco)
             ? crypto.randomUUID()
             : undefined,

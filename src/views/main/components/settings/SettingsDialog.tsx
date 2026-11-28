@@ -26,7 +26,7 @@ import {
   isDefaultWorkspacePaneKind,
 } from "../../models/default-pane";
 
-type Tab = "general" | "remote" | "tools" | "appearance" | "pi" | "codex" | "lsp" | "diagnostics" | "formatting" | "keybindings";
+type Tab = "general" | "remote" | "tools" | "appearance" | "pi" | "codex" | "antigravity" | "lsp" | "diagnostics" | "formatting" | "keybindings";
 
 const DEFAULT_PERF_LOGGING: Required<PerformanceLoggingConfig> = {
   enabled: false,
@@ -369,6 +369,11 @@ export function SettingsDialog() {
             onClick={() => setActiveTab("codex")}
           />
           <TabButton
+            label="Antigravity"
+            active={activeTab === "antigravity"}
+            onClick={() => setActiveTab("antigravity")}
+          />
+          <TabButton
             label="LSP"
             active={activeTab === "lsp"}
             onClick={() => setActiveTab("lsp")}
@@ -424,6 +429,7 @@ export function SettingsDialog() {
             )}
             {activeTab === "pi" && <AgentEnvVarsTab agent="pi" />}
             {activeTab === "codex" && <AgentEnvVarsTab agent="codex" />}
+            {activeTab === "antigravity" && <AgentEnvVarsTab agent="antigravity" />}
             {activeTab === "lsp" && (
               <LspTab disabled={lspDisabled} setDisabled={setLspDisabled} />
             )}
@@ -1037,11 +1043,11 @@ function RemoteTab({
   );
 }
 
-// --- Agent Env Vars Tab (Pi / Codex) ---
+// --- Agent Env Vars Tab (Pi / Codex / Antigravity) ---
 
 const ENV_VAR_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-type AgentEnvKind = "pi" | "codex";
+type AgentEnvKind = "pi" | "codex" | "antigravity";
 
 function AgentEnvVarsTab({ agent }: { agent: AgentEnvKind }) {
   const [names, setNames] = useState<string[] | null>(null);
@@ -1059,12 +1065,18 @@ function AgentEnvVarsTab({ agent }: { agent: AgentEnvKind }) {
           set: api.setCodexEnvVar,
           del: api.deleteCodexEnvVar,
         }
+      : agent === "antigravity"
+      ? {
+          list: api.listAntigravityEnvVarNames,
+          set: api.setAntigravityEnvVar,
+          del: api.deleteAntigravityEnvVar,
+        }
       : {
           list: api.listPiEnvVarNames,
           set: api.setPiEnvVar,
           del: api.deletePiEnvVar,
         };
-  const agentLabel = agent === "codex" ? "Codex" : "Pi";
+  const agentLabel = agent === "codex" ? "Codex" : agent === "antigravity" ? "Antigravity" : "Pi";
 
   useEffect(() => {
     apiBindings.list().then((result: string[]) => setNames(result));

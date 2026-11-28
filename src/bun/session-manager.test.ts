@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AppConfig } from "../shared/ipc-types";
 import { buildCodexHooksToml } from "./hooks/codex-hook-config";
@@ -487,5 +487,121 @@ describe("SessionManager.buildClaudeCommand", () => {
         process.env.HOME = previousHome;
       }
     }
+  });
+});
+
+describe("SessionManager.buildAntigravityCommand", () => {
+  // Resolved so neither path has a symlinked spelling (/tmp → /private/tmp).
+  const agyRoot = join(realpathSync("/tmp"), `tempest-agy-session-test-${process.pid}-${Date.now()}`);
+  const workspacePath = join(agyRoot, "ws");
+  const injectionRoot = join(agyRoot, "zz-inject");
+  const knownId = "11111111-1111-4111-8111-111111111111";
+  const workspaceKey = createHash("sha256").update(workspacePath).digest("hex").slice(0, 16);
+  const injectionDir = join(injectionRoot, "tempest-agy", workspaceKey);
+
+  afterAll(() => {
+    rmSync(agyRoot, { recursive: true, force: true });
+  });
+
+  function manager(config: Partial<AppConfig> = {}, opts: { injectionRoot?: string; keychain?: any } = {}) {
+    return new SessionManager(
+      { workspaceRoot: agyRoot, claudeArgs: [], antigravityPath: "/bin/echo", ...config },
+      opts.keychain ?? null,
+      undefined,
+      {
+        injectionRoot: opts.injectionRoot ?? injectionRoot,
+        conversationExists: async (id) => id === knownId,
+      },
+    );
+  }
+
+  it("launches plain agy with user args last", async () => {
+    const { command } = await manager({ antigravityArgs: ["--model", "flash", "--name=O'Brien"] })
+      .buildAntigravityCommand({ workspacePath });
+    expect(command.slice(0, 2)).toEqual(["/bin/zsh", "-lic"]);
+    const cmd = command[2]!;
+    expect(cmd).toContain(`exec ${shellQuote("/bin/echo")}`);
+    expect(cmd).toContain(shellQuote("--name=O'Brien"));
+    expect(cmd).not.toContain(shellQuote("--add-dir"));
+    expect(cmd).not.toContain(shellQuote("--conversation"));
+    expect(cmd).not.toContain(shellQuote("--continue"));
+  });
+
+  it("resumes a known conversation by id and starts fresh for an unknown one", async () => {
+    const known = (await manager().buildAntigravityCommand({ workspacePath, sessionId: knownId })).command[2]!;
+    expect(known).toContain(`${shellQuote("--conversation")} ${shellQuote(knownId)}`);
+
+    const unknown = (
+      await manager().buildAntigravityCommand({
+        workspacePath,
+        sessionId: "22222222-2222-4222-8222-222222222222",
+      })
+    ).command[2]!;
+    expect(unknown).not.toContain(shellQuote("--conversation"));
+  });
+
+  it("continues the latest conversation for --continue tabs", async () => {
+    const cmd = (await manager().buildAntigravityCommand({ workspacePath, resume: true })).command[2]!;
+    expect(cmd).toContain(shellQuote("--continue"));
+  });
+
+  it("adds a Tempest-owned --add-dir holding hooks and the MCP server", async () => {
+    const cmd = (
+      await manager({ antigravityArgs: ["--model", "flash"] }).buildAntigravityCommand({
+        workspacePath,
+        withHooks: true,
+        withMcp: true,
+        mcpPort: 4567,
+        mcpToken: "s3cr3t-token",
+      })
+    ).command[2]!;
+    expect(cmd).toContain(`${shellQuote("--add-dir")} ${shellQuote(injectionDir)}`);
+    expect(cmd.indexOf(shellQuote("--add-dir"))).toBeLessThan(cmd.indexOf(shellQuote("--model")));
+    // The token lives in the private config file, never in argv.
+    expect(cmd).not.toContain("s3cr3t-token");
+
+    const hooks = JSON.parse(readFileSync(join(injectionDir, ".agents", "hooks.json"), "utf8"));
+    expect(hooks.tempest.Stop[0].command).toContain(
+      `stop ${shellQuote(HookSettingsBuilder.socketPath)} antigravity`,
+    );
+    const mcp = JSON.parse(readFileSync(join(injectionDir, ".agents", "mcp_config.json"), "utf8"));
+    expect(mcp.mcpServers["tempest-webpage"].url).toBe(`http://127.0.0.1:4567/mcp/${workspaceKey}`);
+    expect(mcp.mcpServers["tempest-webpage"].headers.Authorization).toBe("Bearer s3cr3t-token");
+  });
+
+  it("launches without hooks when the hook directory would become agy's working directory", async () => {
+    const cmd = (
+      await manager({}, { injectionRoot: join(agyRoot, "aa-inject") }).buildAntigravityCommand({
+        workspacePath,
+        withHooks: true,
+      })
+    ).command[2]!;
+    expect(cmd).not.toContain(shellQuote("--add-dir"));
+  });
+
+  it("injects configured env vars from the keychain before exec", async () => {
+    const keychain = {
+      setSecret: async () => {},
+      deleteSecret: async () => {},
+      getSecret: async (name: string) => (name === "GEMINI_API_KEY" ? "g-test" : null),
+    };
+    const cmd = (
+      await manager({ antigravityEnvVarNames: ["GEMINI_API_KEY", "MISSING"] }, { keychain })
+        .buildAntigravityCommand({ workspacePath })
+    ).command[2]!;
+    expect(cmd).toContain(`GEMINI_API_KEY=${shellQuote("g-test")}`);
+    expect(cmd).not.toContain("MISSING=");
+    expect(cmd.indexOf("GEMINI_API_KEY=")).toBeLessThan(cmd.indexOf("exec "));
+  });
+
+  it("builds a print-mode batch command with args before the prompt", async () => {
+    const cmd = (
+      await manager({ antigravityArgs: ["--model", "flash"] }).buildAntigravityBatchCommand({
+        workspacePath,
+        prompt: "Inspect scheduled run",
+      })
+    ).command[2]!;
+    expect(cmd).toContain(shellQuote("-p"));
+    expect(cmd.indexOf(shellQuote("--model"))).toBeLessThan(cmd.indexOf(shellQuote("Inspect scheduled run")));
   });
 });

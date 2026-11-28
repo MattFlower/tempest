@@ -5,6 +5,7 @@
 
 import { Electroview } from "electrobun/view";
 import type { BunMessages, WebviewMessages } from "../../../shared/rpc-schema";
+import type { HistoryProviderId } from "../../../shared/ipc-types";
 import { getAllTerminalInstances } from "./terminal-registry";
 
 // Sequence-ordered output buffer for terminal output.
@@ -665,6 +666,14 @@ export const api = {
     withMcp?: boolean;
   }) =>
     rpcRequest.buildCodexCommand(params),
+  buildAntigravityCommand: (params: {
+    workspacePath: string;
+    sessionId?: string;
+    resume?: boolean;
+    withHooks?: boolean;
+    withMcp?: boolean;
+  }) =>
+    rpcRequest.buildAntigravityCommand(params),
   buildEditorCommand: (filePath: string, lineNumber?: number) =>
     rpcRequest.buildEditorCommand({ filePath, lineNumber }),
 
@@ -713,6 +722,13 @@ export const api = {
     rpcRequest.setCodexEnvVar({ name, value }),
   deleteCodexEnvVar: (name: string) =>
     rpcRequest.deleteCodexEnvVar({ name }),
+
+  // Antigravity (agy) env vars (secrets stored in macOS Keychain)
+  listAntigravityEnvVarNames: () => rpcRequest.listAntigravityEnvVarNames(),
+  setAntigravityEnvVar: (name: string, value: string) =>
+    rpcRequest.setAntigravityEnvVar({ name, value }),
+  deleteAntigravityEnvVar: (name: string) =>
+    rpcRequest.deleteAntigravityEnvVar({ name }),
 
   // Repo settings
   getRepoSettings: (repoPath: string) =>
@@ -855,20 +871,22 @@ export const api = {
   getHistorySessions: (
     scope: "all" | "project",
     workspacePath?: string,
-    provider: "claude" | "pi" | "codex" = "claude",
+    provider: HistoryProviderId = "claude",
   ) => rpcRequest.getHistorySessions({ scope, workspacePath, provider }),
   searchHistory: (
     query: string,
     scope: "all" | "project",
     workspacePath?: string,
-    provider: "claude" | "pi" | "codex" = "claude",
+    provider: HistoryProviderId = "claude",
   ) => rpcRequest.searchHistory({ query, scope, workspacePath, provider }),
   getSessionMessages: (sessionFilePath: string) =>
     rpcRequest.getSessionMessages({ sessionFilePath }),
-  isHistorySearchAvailable: (provider: "claude" | "pi" | "codex" = "claude") =>
+  isHistorySearchAvailable: (provider: HistoryProviderId = "claude") =>
     rpcRequest.isHistorySearchAvailable({ provider }),
   resolveCodexSessionId: (sessionFilePath: string) =>
     rpcRequest.resolveCodexSessionId({ sessionFilePath }),
+  resolveAntigravitySessionId: (sessionFilePath: string) =>
+    rpcRequest.resolveAntigravitySessionId({ sessionFilePath }),
 
   // Plan lookup
   getSessionPlanPath: (sessionId: string, workspacePath: string) =>

@@ -5,9 +5,9 @@
 // ============================================================
 
 import { useCallback, useMemo } from "react";
-import type { SessionSummary } from "../../../../shared/ipc-types";
+import type { HistoryProviderId, SessionSummary } from "../../../../shared/ipc-types";
 
-export type HistoryProvider = "claude" | "pi" | "codex";
+export type HistoryProvider = HistoryProviderId;
 
 interface SessionListProps {
   sessions: SessionSummary[];
@@ -122,6 +122,11 @@ export function SessionList({
           label="Codex"
           isActive={provider === "codex"}
           onClick={() => onProviderChange("codex")}
+        />
+        <ScopeButton
+          label="Antigravity"
+          isActive={provider === "antigravity"}
+          onClick={() => onProviderChange("antigravity")}
         />
       </div>
 

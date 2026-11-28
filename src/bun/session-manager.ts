@@ -12,7 +12,15 @@ import {
   probeCodexHookTrust,
   type CodexHookTrustResolver,
 } from "./hooks/codex-hook-config";
+import {
+  antigravityInjectionDir,
+  buildAntigravityHooksJson,
+  buildAntigravityMcpConfigJson,
+  injectionSortsAfterWorkspace,
+  writeAntigravityInjection,
+} from "./hooks/antigravity-hook-config";
 import { HookSettingsBuilder } from "./hooks/hook-settings-builder";
+import { antigravityConversationExists } from "./history/antigravity-paths";
 import type { KeychainClient } from "./keychain";
 
 /** Key the MCP HTTP server uses to route a session's tool calls to its workspace. */
@@ -30,15 +38,25 @@ export class SessionManager {
   private cachedPATH: string;
   private keychain: KeychainClient | null;
   private codexHookTrustResolver: CodexHookTrustResolver;
+  private antigravityInjectionRoot?: string;
+  private antigravityConversationExists: (id: string) => Promise<boolean>;
 
   constructor(
     config: AppConfig,
     keychain: KeychainClient | null = null,
     codexHookTrustResolver: CodexHookTrustResolver = probeCodexHookTrust,
+    antigravity: {
+      /** Parent of the per-workspace `--add-dir` directories. Defaults to the system temp dir. */
+      injectionRoot?: string;
+      conversationExists?: (id: string) => Promise<boolean>;
+    } = {},
   ) {
     this.config = config;
     this.keychain = keychain;
     this.codexHookTrustResolver = codexHookTrustResolver;
+    this.antigravityInjectionRoot = antigravity.injectionRoot;
+    this.antigravityConversationExists =
+      antigravity.conversationExists ?? antigravityConversationExists;
     this.cachedPATH = this.captureLoginShellPATH();
   }
 
@@ -298,6 +316,93 @@ export class SessionManager {
     const assignments = await this.buildAgentEnvAssignments(
       "codex",
       this.config.codexEnvVarNames ?? [],
+    );
+    const prefix = assignments.length > 0 ? `${assignments.join(" ")} ` : "";
+    return { command: ["/bin/zsh", "-lic", `${prefix}exec ${quoted}`] };
+  }
+
+  /**
+   * Hooks and the MCP server reach agy through a Tempest-owned directory
+   * passed with `--add-dir` (see antigravity-hook-config.ts), so the user's
+   * ~/.gemini/config and the repo's .agents/ are never modified.
+   */
+  async buildAntigravityCommand(params: {
+    workspacePath: string;
+    sessionId?: string;
+    resume?: boolean;
+    withHooks?: boolean;
+    withMcp?: boolean;
+    mcpPort?: number;
+    mcpToken?: string;
+  }): Promise<{ command: string[] }> {
+    const agyPath = this.resolveBinary("agy", this.config.antigravityPath);
+    const parts: string[] = [agyPath];
+
+    if (params.sessionId) {
+      if (await this.antigravityConversationExists(params.sessionId)) {
+        parts.push("--conversation", params.sessionId);
+      } else {
+        console.log(
+          `[session] Antigravity conversation ${params.sessionId} not found, starting new session`,
+        );
+      }
+    } else if (params.resume) {
+      parts.push("--continue");
+    }
+
+    const wantsMcp = !!(params.withMcp && params.mcpPort && params.mcpToken);
+    if (params.withHooks || wantsMcp) {
+      const workspaceKey = mcpWorkspaceKey(params.workspacePath);
+      const injectionDir = antigravityInjectionDir(workspaceKey, this.antigravityInjectionRoot);
+      if (!injectionSortsAfterWorkspace(injectionDir, params.workspacePath)) {
+        // agy would adopt the injected directory as its working directory.
+        console.warn(
+          `[session] Antigravity hook directory ${injectionDir} sorts before workspace ${params.workspacePath}; launching without hooks or MCP tools`,
+        );
+      } else {
+        try {
+          await writeAntigravityInjection({
+            injectionDir,
+            hooksJson: params.withHooks
+              ? buildAntigravityHooksJson(
+                  HookSettingsBuilder.hookBinaryPath,
+                  shellQuote(HookSettingsBuilder.socketPath),
+                )
+              : undefined,
+            mcpConfigJson:
+              wantsMcp && params.mcpPort && params.mcpToken
+                ? buildAntigravityMcpConfigJson(params.mcpPort, params.mcpToken, workspaceKey)
+                : undefined,
+          });
+          parts.push("--add-dir", injectionDir);
+        } catch (err) {
+          console.warn("[session] Failed to write Antigravity hook directory; launching without hooks:", err);
+        }
+      }
+    }
+
+    parts.push(...(this.config.antigravityArgs ?? []));
+
+    const quoted = parts.map(shellQuote).join(" ");
+    const assignments = await this.buildAgentEnvAssignments(
+      "antigravity",
+      this.config.antigravityEnvVarNames ?? [],
+    );
+    const prefix = assignments.length > 0 ? `${assignments.join(" ")} ` : "";
+    return { command: ["/bin/zsh", "-lic", `${prefix}exec ${quoted}`] };
+  }
+
+  async buildAntigravityBatchCommand(params: {
+    workspacePath: string;
+    prompt: string;
+  }): Promise<{ command: string[] }> {
+    const agyPath = this.resolveBinary("agy", this.config.antigravityPath);
+    const parts: string[] = [agyPath, "-p", ...(this.config.antigravityArgs ?? []), params.prompt];
+
+    const quoted = parts.map(shellQuote).join(" ");
+    const assignments = await this.buildAgentEnvAssignments(
+      "antigravity",
+      this.config.antigravityEnvVarNames ?? [],
     );
     const prefix = assignments.length > 0 ? `${assignments.join(" ")} ` : "";
     return { command: ["/bin/zsh", "-lic", `${prefix}exec ${quoted}`] };

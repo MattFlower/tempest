@@ -39,6 +39,12 @@ export const DEFAULT_PANE_OPTIONS: readonly DefaultPaneOption[] = [
     tabLabel: "Codex",
   },
   {
+    kind: PaneTabKind.Antigravity,
+    label: "Antigravity",
+    description: "Start Antigravity (agy) in the workspace.",
+    tabLabel: "Antigravity",
+  },
+  {
     kind: PaneTabKind.Shell,
     label: "Terminal",
     description: "Start a regular shell terminal.",
@@ -93,6 +99,7 @@ export function createDefaultWorkspaceTab(kind: unknown): PaneTab {
     option.kind === PaneTabKind.Claude ||
     option.kind === PaneTabKind.Pi ||
     option.kind === PaneTabKind.Codex ||
+    option.kind === PaneTabKind.Antigravity ||
     option.kind === PaneTabKind.Shell;
 
   return createTab(option.kind, option.tabLabel, {

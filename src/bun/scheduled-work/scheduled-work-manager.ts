@@ -378,7 +378,7 @@ export class ScheduledWorkManager {
     const prompt = draft.prompt.trim();
     if (!title) return { error: "Add a task title." };
     if (!prompt) return { error: "Add instructions for the agent." };
-    if (!["claude", "pi", "codex"].includes(draft.agent)) return { error: "Choose a supported agent." };
+    if (!["claude", "pi", "codex", "antigravity"].includes(draft.agent)) return { error: "Choose a supported agent." };
     const scheduleError = validateSchedule(draft.schedule);
     if (scheduleError) return { error: scheduleError };
 
@@ -516,6 +516,9 @@ export class ScheduledWorkManager {
   private buildCommand(agent: ScheduledAgent, workspacePath: string, prompt: string): Promise<{ command: string[] }> {
     if (agent === "claude") return this.sessionManager.buildClaudeBatchCommand({ workspacePath, prompt });
     if (agent === "pi") return this.sessionManager.buildPiBatchCommand({ workspacePath, prompt });
+    if (agent === "antigravity") {
+      return this.sessionManager.buildAntigravityBatchCommand({ workspacePath, prompt });
+    }
     return this.sessionManager.buildCodexBatchCommand({ workspacePath, prompt });
   }
 

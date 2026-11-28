@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Browser tabs no longer show a stale dark rectangle where the command palette (or another overlay) sat after it closed while the browser was hidden, e.g. picking a palette item that switches away from the browser tab and then switching back. `auto-mask.ts` was advancing its mask signature and calling `syncDimensions(true)` while the hidden webview had a `0×0` rect (which Electrobun skips), leaving the old native mask active on return. It now skips the sync while hidden, watches the webview with a `ResizeObserver` and forces one mask sync whenever it becomes visible (tab switch, an ancestor leaving `display:none`, a split growing from `0×0`). BrowserPane pushes the current masks before unhiding the native view, so the old mask can't paint for a frame.
 - Codex history, search and session resume now read zstd-compressed rollouts (`rollout-*.jsonl.zst`), which current Codex versions use for finished sessions. Previously those sessions were invisible to Tempest.
 - Token usage in the footer works again: current `ccusage` moved the per-project `--instances` breakdown under `ccusage claude daily`, so the old invocation failed on every refresh.
 - Browser back/forward buttons now reflect real navigation state (`canGoBack()` / `canGoForward()` are async and were being treated as always true).

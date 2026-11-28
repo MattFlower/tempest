@@ -67,8 +67,12 @@ ported from the old fork's preload patch onto the public webview API:
 
 `BrowserPane.tsx` attaches it per webview and still owns hide/show
 (`toggleHidden` + passthrough + `display:none`) for tab/workspace
-visibility; auto-mask leaves passthrough alone while the webview is
-hidden (0×0 rect).
+visibility; auto-mask leaves passthrough and native mask sync alone
+while the webview is hidden (0×0 rect). When the webview becomes
+visible again (detected by a `ResizeObserver`, whatever revealed it)
+auto-mask forces one `syncDimensions(true)`. `BrowserPane.tsx` also calls
+`syncAutoMask` before `toggleHidden(false)` when showing the pane, so the
+native view never paints with the mask from before it was hidden.
 
 ## Known limitations and follow-ups
 

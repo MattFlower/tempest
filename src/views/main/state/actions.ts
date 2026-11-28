@@ -3,7 +3,7 @@
 // store and transform the pane tree using immutable helpers.
 // ============================================================
 
-import { PaneTabKind, ProgressState } from "../../../shared/ipc-types";
+import { PaneTabKind, ProgressState, type HistoryProviderId } from "../../../shared/ipc-types";
 import { isImageFile } from "../../../shared/file-types";
 import {
   type PaneNode,
@@ -460,7 +460,7 @@ export function containsPane(node: PaneNode, paneId: string): boolean {
 // --- Resume a historical session in a new tab ---
 
 /**
- * Open a new Claude, Pi, or Codex tab pre-populated with a session from
+ * Open a new Claude, Pi, Codex, or Antigravity tab pre-populated with a session from
  * the Chat History viewer.
  *
  * - Claude: `sessionRef` is the .jsonl filename sans extension (the
@@ -469,9 +469,11 @@ export function containsPane(node: PaneNode, paneId: string): boolean {
  *   Passed via `--session <path>`.
  * - Codex: `sessionRef` is the Codex session UUID (from the rollout
  *   header). Passed as `codex resume <id>`.
+ * - Antigravity: `sessionRef` is the agy conversation UUID. Passed as
+ *   `agy --conversation <id>`.
  */
 export function resumeSessionInNewTab(
-  provider: "claude" | "pi" | "codex",
+  provider: HistoryProviderId,
   sessionRef: string,
 ) {
   const ctx = currentTree();
@@ -492,6 +494,11 @@ export function resumeSessionInNewTab(
         })
       : provider === "codex"
       ? createTab(PaneTabKind.Codex, "Codex", {
+          terminalId,
+          sessionId: sessionRef,
+        })
+      : provider === "antigravity"
+      ? createTab(PaneTabKind.Antigravity, "Antigravity", {
           terminalId,
           sessionId: sessionRef,
         })

@@ -186,6 +186,25 @@ export function TerminalPane({
           console.error("Failed to build Codex command:", e);
           command = ["/bin/zsh", "-lic", "exec codex"];
         }
+      } else if (tabKindRef.current === PaneTabKind.Antigravity) {
+        try {
+          const mcpTools = useStore.getState().config?.mcpTools;
+          const mcpEnabled =
+            mcpTools?.showWebpage !== false
+            || mcpTools?.showMermaidDiagram !== false
+            || mcpTools?.showMarkdown !== false;
+          const result = await api.buildAntigravityCommand({
+            workspacePath: cwdRef.current,
+            sessionId: sessionIdRef.current,
+            resume: resumeRef.current,
+            withHooks: true,
+            withMcp: mcpEnabled,
+          });
+          command = result.command;
+        } catch (e) {
+          console.error("Failed to build Antigravity command:", e);
+          command = ["/bin/zsh", "-lic", "exec agy"];
+        }
       } else {
         try {
           const result = await api.buildShellCommand({

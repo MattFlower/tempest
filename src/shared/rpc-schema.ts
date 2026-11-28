@@ -12,6 +12,7 @@ import type {
   DirEntry,
   FileTreeSessionState,
   FindInFilesResult,
+  HistoryProviderId,
   HookEvent,
   HttpServerConfig,
   JJBookmark,
@@ -137,6 +138,16 @@ export interface BunRequests {
     };
     response: { command: string[] };
   };
+  buildAntigravityCommand: {
+    params: {
+      workspacePath: string;
+      sessionId?: string;
+      resume?: boolean;
+      withHooks?: boolean;
+      withMcp?: boolean;
+    };
+    response: { command: string[] };
+  };
   buildEditorCommand: {
     params: { filePath: string; lineNumber?: number };
     response: { command: string[] };
@@ -245,6 +256,20 @@ export interface BunRequests {
     response: { success: boolean; error?: string };
   };
   deleteCodexEnvVar: {
+    params: { name: string };
+    response: { success: boolean; error?: string };
+  };
+
+  // Antigravity (agy) env vars (secrets stored in macOS Keychain)
+  listAntigravityEnvVarNames: {
+    params: void;
+    response: string[];
+  };
+  setAntigravityEnvVar: {
+    params: { name: string; value: string };
+    response: { success: boolean; error?: string };
+  };
+  deleteAntigravityEnvVar: {
     params: { name: string };
     response: { success: boolean; error?: string };
   };
@@ -476,7 +501,7 @@ export interface BunRequests {
     params: {
       scope: "all" | "project";
       workspacePath?: string;
-      provider?: "claude" | "pi" | "codex";
+      provider?: HistoryProviderId;
     };
     response: SessionSummary[];
   };
@@ -485,7 +510,7 @@ export interface BunRequests {
       query: string;
       scope: "all" | "project";
       workspacePath?: string;
-      provider?: "claude" | "pi" | "codex";
+      provider?: HistoryProviderId;
     };
     response: SessionSummary[];
   };
@@ -494,12 +519,16 @@ export interface BunRequests {
     response: SessionMessage[];
   };
   isHistorySearchAvailable: {
-    params: { provider?: "claude" | "pi" | "codex" };
+    params: { provider?: HistoryProviderId };
     response: boolean;
   };
   resolveCodexSessionId: {
     params: { sessionFilePath: string };
     response: { codexSessionId: string | null };
+  };
+  resolveAntigravitySessionId: {
+    params: { sessionFilePath: string };
+    response: { conversationId: string | null };
   };
 
   // Markdown

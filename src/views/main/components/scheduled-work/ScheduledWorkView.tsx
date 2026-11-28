@@ -23,6 +23,7 @@ const AGENTS: Array<{ id: ScheduledAgent; label: string }> = [
   { id: "claude", label: "Claude" },
   { id: "pi", label: "Pi" },
   { id: "codex", label: "Codex" },
+  { id: "antigravity", label: "Antigravity" },
 ];
 
 function dateTimeLocalValue(date: Date): string {

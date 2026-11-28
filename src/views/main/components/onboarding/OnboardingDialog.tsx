@@ -60,7 +60,7 @@ export function OnboardingDialog({ defaultRoot, onComplete }: OnboardingDialogPr
       setBinaries(result);
       setChecking(false);
     }).catch(() => {
-      setBinaries({ git: false, jj: false, claude: false, gh: false, codex: false });
+      setBinaries({ git: false, jj: false, claude: false, gh: false, codex: false, agy: false });
       setChecking(false);
     });
   }, []);
@@ -166,6 +166,7 @@ export function OnboardingDialog({ defaultRoot, onComplete }: OnboardingDialogPr
           <BinaryCheckRow name="jj" found={binaries?.jj ?? false} checking={checking} optional />
           <BinaryCheckRow name="claude" found={binaries?.claude ?? false} checking={checking} />
           <BinaryCheckRow name="codex" found={binaries?.codex ?? false} checking={checking} optional />
+          <BinaryCheckRow name="agy" found={binaries?.agy ?? false} checking={checking} optional />
           <BinaryCheckRow name="gh" found={binaries?.gh ?? false} checking={checking} optional />
         </div>
 

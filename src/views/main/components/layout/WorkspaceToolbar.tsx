@@ -25,6 +25,7 @@ function addTabToFocusedPane(kind: PaneTabKind, label: string, overrides?: Recor
   if (!focusedPaneId) return;
   const tab = createTab(kind, label, {
     ...(kind === PaneTabKind.Claude || kind === PaneTabKind.Shell || kind === PaneTabKind.Pi || kind === PaneTabKind.Codex
+      || kind === PaneTabKind.Antigravity
       ? { terminalId: crypto.randomUUID() }
       : {}),
     ...(kind === PaneTabKind.Browser ? { browserURL: "https://google.com" } : {}),
@@ -521,6 +522,8 @@ export function WorkspaceToolbar({ workspacePath }: WorkspaceToolbarProps) {
     { label: "Pi (Continue)", action: () => addTabToFocusedPane(PaneTabKind.Pi, "Pi", { resume: true }) },
     { label: "Codex", action: () => addTabToFocusedPane(PaneTabKind.Codex, "Codex") },
     { label: "Codex (Continue)", action: () => addTabToFocusedPane(PaneTabKind.Codex, "Codex", { resume: true }) },
+    { label: "Antigravity", action: () => addTabToFocusedPane(PaneTabKind.Antigravity, "Antigravity") },
+    { label: "Antigravity (Continue)", action: () => addTabToFocusedPane(PaneTabKind.Antigravity, "Antigravity", { resume: true }) },
     { label: "Browser", action: () => addTabToFocusedPane(PaneTabKind.Browser, "Browser") },
     { label: "Chat History", action: () => addTabToFocusedPane(PaneTabKind.HistoryViewer, "History") },
   ];
@@ -533,6 +536,8 @@ export function WorkspaceToolbar({ workspacePath }: WorkspaceToolbarProps) {
     { label: "Pi (Continue)", action: () => splitWithTab(PaneTabKind.Pi, "Pi", { resume: true }) },
     { label: "Codex", action: () => splitWithTab(PaneTabKind.Codex, "Codex") },
     { label: "Codex (Continue)", action: () => splitWithTab(PaneTabKind.Codex, "Codex", { resume: true }) },
+    { label: "Antigravity", action: () => splitWithTab(PaneTabKind.Antigravity, "Antigravity") },
+    { label: "Antigravity (Continue)", action: () => splitWithTab(PaneTabKind.Antigravity, "Antigravity", { resume: true }) },
     { label: "Browser", action: () => splitWithTab(PaneTabKind.Browser, "Browser") },
     { label: "Chat History", action: () => splitWithTab(PaneTabKind.HistoryViewer, "History") },
   ];

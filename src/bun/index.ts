@@ -36,6 +36,7 @@ import { ScheduledWorkManager } from "./scheduled-work/scheduled-work-manager";
 import { HistoryStore } from "./history/history-store";
 import { PiHistoryStore } from "./history/pi-history-store";
 import { CodexHistoryStore } from "./history/codex-history-store";
+import { AntigravityHistoryStore } from "./history/antigravity-history-store";
 import { HistoryAggregator } from "./history/history-aggregator";
 import {
   readMarkdownFile,
@@ -156,16 +157,20 @@ HookSettingsBuilder.cleanupStaleSettingsFiles().catch((err) =>
   console.error("[main] Settings cleanup failed:", err),
 );
 const activityTracker = new SessionActivityTracker();
+/** Last Antigravity conversation id sent to the webview, per terminal. */
+const antigravityConversationByTerminal = new Map<string, string>();
 
 // --- Stream G: History ---
 const historyStore = new HistoryStore();
 const piHistoryStore = new PiHistoryStore();
 const codexHistoryStore = new CodexHistoryStore();
+const antigravityHistoryStore = new AntigravityHistoryStore();
 const codexSessionWatcher = new CodexSessionWatcher();
 const historyAggregator = new HistoryAggregator();
 historyAggregator.register(historyStore);
 historyAggregator.register(piHistoryStore);
 historyAggregator.register(codexHistoryStore);
+historyAggregator.register(antigravityHistoryStore);
 const aiContextProvider = new AIContextProvider(historyAggregator);
 
 let workspaceManagerInitializePromise: Promise<void> | null = null;
@@ -424,7 +429,13 @@ function enrichTreeWithShellCwds(node: any): void {
   if (!node) return;
   if (node.type === "leaf" && node.pane?.tabs) {
     for (const tab of node.pane.tabs) {
-      if (tab.kind !== "shell" && tab.kind !== "claude" && tab.kind !== "pi" && tab.kind !== "codex") continue;
+      if (
+        tab.kind !== "shell"
+        && tab.kind !== "claude"
+        && tab.kind !== "pi"
+        && tab.kind !== "codex"
+        && tab.kind !== "antigravity"
+      ) continue;
       if (!tab.terminalId) continue;
       const cached = scrollbackCache.get(tab.terminalId);
       if (cached?.cwd) tab.shellCwd = cached.cwd;
@@ -693,6 +704,11 @@ const rpc: any = (BrowserView.defineRPC as any)({
         mcpPort: mcpServer.getPort(),
         mcpToken: mcpServer.getToken(),
       }),
+      buildAntigravityCommand: (params: any) => sessionManager.buildAntigravityCommand({
+        ...params,
+        mcpPort: mcpServer.getPort(),
+        mcpToken: mcpServer.getToken(),
+      }),
       buildEditorCommand: async (params: any) => {
         const config = await loadConfig();
         const editor = config.editor ?? "nvim";
@@ -852,6 +868,48 @@ const rpc: any = (BrowserView.defineRPC as any)({
             await workspaceManager.saveConfig({
               ...config,
               codexEnvVarNames: existing.filter((n) => n !== name),
+            });
+          }
+          return { success: true };
+        } catch (err: any) {
+          return { success: false, error: err?.message ?? String(err) };
+        }
+      },
+
+      // --- Antigravity (agy) env vars (keychain-backed) ---
+      listAntigravityEnvVarNames: () => {
+        return workspaceManager.getConfig().antigravityEnvVarNames ?? [];
+      },
+      setAntigravityEnvVar: async (_params: any) => {
+        const { name, value } = _params as { name: string; value: string };
+        if (!isValidEnvVarName(name)) {
+          return { success: false, error: `Invalid env var name: ${name}` };
+        }
+        try {
+          await keychain.setSecret(name, value);
+          const config = workspaceManager.getConfig();
+          const existing = config.antigravityEnvVarNames ?? [];
+          if (!existing.includes(name)) {
+            await workspaceManager.saveConfig({
+              ...config,
+              antigravityEnvVarNames: [...existing, name].sort(),
+            });
+          }
+          return { success: true };
+        } catch (err: any) {
+          return { success: false, error: err?.message ?? String(err) };
+        }
+      },
+      deleteAntigravityEnvVar: async (_params: any) => {
+        const { name } = _params as { name: string };
+        try {
+          await keychain.deleteSecret(name);
+          const config = workspaceManager.getConfig();
+          const existing = config.antigravityEnvVarNames ?? [];
+          if (existing.includes(name)) {
+            await workspaceManager.saveConfig({
+              ...config,
+              antigravityEnvVarNames: existing.filter((n) => n !== name),
             });
           }
           return { success: true };
@@ -1065,6 +1123,7 @@ const rpc: any = (BrowserView.defineRPC as any)({
           claude: canResolve("claude", config.claudePath),
           gh: canResolve("gh", config.ghPath),
           codex: canResolve("codex", config.codexPath),
+          agy: canResolve("agy", config.antigravityPath),
         };
       },
       setWorkspaceRoot: async (_params: any) => {
@@ -1115,6 +1174,11 @@ const rpc: any = (BrowserView.defineRPC as any)({
         const { sessionFilePath } = params as { sessionFilePath: string };
         const id = await codexHistoryStore.resolveCodexSessionId(sessionFilePath);
         return { codexSessionId: id ?? null };
+      },
+      resolveAntigravitySessionId: async (params: any) => {
+        const { sessionFilePath } = params as { sessionFilePath: string };
+        const id = antigravityHistoryStore.resolveConversationId(sessionFilePath);
+        return { conversationId: id ?? null };
       },
 
       // --- Markdown (Feature 4) ---
@@ -1746,6 +1810,7 @@ ptyManager.onOutput((id, data, seq) => {
 });
 
 ptyManager.onExit((id, exitCode) => {
+  antigravityConversationByTerminal.delete(id);
   try {
     win.webview.rpc.send.terminalExit({ id, exitCode });
     webviewSendReady = true;
@@ -2010,6 +2075,23 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
           event.cwd,
           workspaceManager.getAllWorkspaces().map((ws) => ws.path),
         );
+      }
+
+      // Antigravity: every hook payload carries the conversation id, so
+      // session-id discovery rides on the activity hooks. Re-sent only
+      // when it changes (e.g. after /new or /fork in the same tab).
+      if (event.agent === "antigravity" && event.sessionId) {
+        if (event.cwd) antigravityHistoryStore.recordWorkspace(event.sessionId, event.cwd);
+        const terminalId = ptyManager.findTerminalByPid(event.pid);
+        if (terminalId && antigravityConversationByTerminal.get(terminalId) !== event.sessionId) {
+          antigravityConversationByTerminal.set(terminalId, event.sessionId);
+          try {
+            win.webview.rpc.send.sessionIdResolved({
+              terminalId,
+              sessionId: event.sessionId,
+            });
+          } catch { /* webview not ready yet */ }
+        }
       }
 
       activityTracker.handleEvent(event);

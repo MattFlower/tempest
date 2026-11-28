@@ -4,9 +4,9 @@
 // on-disk session files and exposes them via this interface.
 // ============================================================
 
-import type { SessionSummary, SessionMessage } from "../../shared/ipc-types";
+import type { HistoryProviderId, SessionSummary, SessionMessage } from "../../shared/ipc-types";
 
-export type HistoryProviderId = "claude" | "pi" | "codex";
+export type { HistoryProviderId };
 
 export interface SessionHistoryProvider {
   readonly providerId: HistoryProviderId;

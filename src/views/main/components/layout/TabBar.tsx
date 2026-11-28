@@ -85,7 +85,8 @@ export function TabBar({ pane }: TabBarProps) {
         kind === PaneTabKind.Shell ||
         kind === PaneTabKind.Claude ||
         kind === PaneTabKind.Pi ||
-        kind === PaneTabKind.Codex
+        kind === PaneTabKind.Codex ||
+        kind === PaneTabKind.Antigravity
       ) {
         payload.terminalId = crypto.randomUUID();
       }
@@ -178,6 +179,8 @@ export function TabBar({ pane }: TabBarProps) {
             <button onClick={() => addTabToPane(PaneTabKind.Pi, "Pi", { resume: true })} className="w-full text-left px-3 py-1.5 text-xs text-[var(--ctp-text)] hover:bg-[var(--ctp-surface1)] transition-colors">Pi (Continue)</button>
             <button onClick={() => addTabToPane(PaneTabKind.Codex, "Codex")} className="w-full text-left px-3 py-1.5 text-xs text-[var(--ctp-text)] hover:bg-[var(--ctp-surface1)] transition-colors">Codex</button>
             <button onClick={() => addTabToPane(PaneTabKind.Codex, "Codex", { resume: true })} className="w-full text-left px-3 py-1.5 text-xs text-[var(--ctp-text)] hover:bg-[var(--ctp-surface1)] transition-colors">Codex (Continue)</button>
+            <button onClick={() => addTabToPane(PaneTabKind.Antigravity, "Antigravity")} className="w-full text-left px-3 py-1.5 text-xs text-[var(--ctp-text)] hover:bg-[var(--ctp-surface1)] transition-colors">Antigravity</button>
+            <button onClick={() => addTabToPane(PaneTabKind.Antigravity, "Antigravity", { resume: true })} className="w-full text-left px-3 py-1.5 text-xs text-[var(--ctp-text)] hover:bg-[var(--ctp-surface1)] transition-colors">Antigravity (Continue)</button>
             <button onClick={() => addTabToPane(PaneTabKind.Browser, "Browser")} className="w-full text-left px-3 py-1.5 text-xs text-[var(--ctp-text)] hover:bg-[var(--ctp-surface1)] transition-colors">Browser</button>
             <button onClick={() => addTabToPane(PaneTabKind.HistoryViewer, "History")} className="w-full text-left px-3 py-1.5 text-xs text-[var(--ctp-text)] hover:bg-[var(--ctp-surface1)] transition-colors">Chat History</button>
           </div>

@@ -57,14 +57,7 @@ export class HookEventListener {
             const text = new TextDecoder().decode(combined);
             const raw = JSON.parse(text);
             // The hook binary sends snake_case keys — normalize to camelCase
-            const event: HookEvent = {
-              eventType: raw.event_type ?? raw.eventType,
-              pid: raw.pid,
-              sessionId: raw.session_id ?? raw.sessionId,
-              cwd: raw.cwd,
-              transcriptPath: raw.transcript_path ?? raw.transcriptPath,
-              toolName: raw.tool_name ?? raw.toolName,
-            };
+            const event = normalizeHookPayload(raw);
             onEvent(event);
           } catch {
             // Ignore malformed messages
@@ -90,4 +83,22 @@ export class HookEventListener {
       // Already removed
     }
   }
+}
+
+/**
+ * Map a raw hook payload onto a HookEvent. Claude and Codex send
+ * snake_case keys; Antigravity sends camelCase (protojson) with its own
+ * names for the session id and tool.
+ */
+export function normalizeHookPayload(raw: any): HookEvent {
+  const event: HookEvent = {
+    eventType: raw.event_type ?? raw.eventType,
+    pid: raw.pid,
+    sessionId: raw.session_id ?? raw.sessionId ?? raw.conversationId,
+    cwd: raw.cwd,
+    transcriptPath: raw.transcript_path ?? raw.transcriptPath,
+    toolName: raw.tool_name ?? raw.toolName ?? raw.toolCall?.name,
+  };
+  if (typeof raw.agent === "string") event.agent = raw.agent;
+  return event;
 }

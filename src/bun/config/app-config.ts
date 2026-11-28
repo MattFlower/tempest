@@ -152,6 +152,7 @@ export function normalizeConfig(raw: unknown): AppConfig {
   if (typeof raw.ghPath === "string") normalized.ghPath = raw.ghPath;
   if (typeof raw.piPath === "string") normalized.piPath = raw.piPath;
   if (typeof raw.codexPath === "string") normalized.codexPath = raw.codexPath;
+  if (typeof raw.antigravityPath === "string") normalized.antigravityPath = raw.antigravityPath;
 
   if (isStringArray(raw.piArgs)) {
     normalized.piArgs = raw.piArgs;
@@ -161,12 +162,20 @@ export function normalizeConfig(raw: unknown): AppConfig {
     normalized.codexArgs = raw.codexArgs;
   }
 
+  if (isStringArray(raw.antigravityArgs)) {
+    normalized.antigravityArgs = raw.antigravityArgs;
+  }
+
   if (isStringArray(raw.piEnvVarNames)) {
     normalized.piEnvVarNames = raw.piEnvVarNames;
   }
 
   if (isStringArray(raw.codexEnvVarNames)) {
     normalized.codexEnvVarNames = raw.codexEnvVarNames;
+  }
+
+  if (isStringArray(raw.antigravityEnvVarNames)) {
+    normalized.antigravityEnvVarNames = raw.antigravityEnvVarNames;
   }
 
   if (typeof raw.editor === "string") normalized.editor = raw.editor;

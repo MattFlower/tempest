@@ -57,6 +57,7 @@ function addTabToFocusedPane(kind: PaneTabKind, label: string, overrides?: Recor
     kind === PaneTabKind.Shell ||
     kind === PaneTabKind.Pi ||
     kind === PaneTabKind.Codex ||
+    kind === PaneTabKind.Antigravity ||
     (kind === PaneTabKind.Editor &&
       overrides?.editorType !== EditorType.Monaco &&
       !(overrides?.editorType === undefined && isMonacoDefault()));
@@ -178,6 +179,13 @@ export const COMMANDS: Command[] = [
     category: "tabs",
     canOpenAsPane: true,
     run: () => addTabToFocusedPane(PaneTabKind.Codex, "Codex"),
+  },
+  {
+    id: "new-antigravity",
+    label: "Antigravity",
+    category: "tabs",
+    canOpenAsPane: true,
+    run: () => addTabToFocusedPane(PaneTabKind.Antigravity, "Antigravity"),
   },
   {
     id: "new-shell",

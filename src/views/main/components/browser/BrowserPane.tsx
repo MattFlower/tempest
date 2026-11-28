@@ -11,7 +11,7 @@ import { useStore } from "../../state/store";
 import { ViewMode } from "../../../../shared/ipc-types";
 import { BrowserToolbar, FindBar } from "./BrowserToolbar";
 import { api } from "../../state/rpc-client";
-import { attachAutoMask, maskSelectorFor } from "./auto-mask";
+import { attachAutoMask, maskSelectorFor, syncAutoMask } from "./auto-mask";
 
 // Electrobun webview element type (system webview custom element)
 interface ElectrobunWebview extends HTMLElement {
@@ -317,9 +317,12 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
         const visible = isTrulyVisibleRef.current;
         try {
           if (visible) {
+            // Correct the masks before unhiding so a stale mask never
+            // paints (see the show/hide effect below).
             el.style.display = "";
-            el.toggleHidden(false);
             el.togglePassthrough(false);
+            syncAutoMask(el);
+            el.toggleHidden(false);
           } else {
             el.toggleHidden(true);
             el.togglePassthrough(true);
@@ -364,9 +367,14 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
     try {
       const shouldShow = isTrulyVisible && !popoverOpen;
       if (shouldShow) {
+        // Restore layout first so the rect is non-zero, then let auto-mask
+        // push the current masks (it may also re-enable passthrough if an
+        // overlay is still open) before the native view is unhidden, so it
+        // never paints a frame with the mask from before it was hidden.
         el.style.display = "";
-        el.toggleHidden(false);
         el.togglePassthrough(false);
+        syncAutoMask(el);
+        el.toggleHidden(false);
       } else {
         el.toggleHidden(true);
         el.togglePassthrough(true);

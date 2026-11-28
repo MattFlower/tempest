@@ -36,7 +36,10 @@ export interface Rect {
 export interface AutoMaskWebview extends HTMLElement {
   syncDimensions(force?: boolean): void;
   togglePassthrough(value?: boolean): void;
-  /** Null until the native webview exists; toggles are no-ops before that. */
+  /**
+   * A number once the native webview exists. Null before that, and
+   * undefined on an element the custom element hasn't upgraded yet.
+   */
   webviewId?: number | null;
   passthroughEnabled?: boolean;
 }
@@ -307,6 +310,29 @@ function setToken(el: HTMLElement, token: string, on: boolean) {
   else el.setAttribute(MASK_ATTRIBUTE, [...tokens].join(" "));
 }
 
+const updaters = new WeakMap<AutoMaskWebview, () => void>();
+
+/**
+ * Test-only: drop the document-wide observer and caches so a later test
+ * (or another DOM implementation) starts from a clean module state.
+ */
+export function resetAutoMaskForTests(): void {
+  observer?.disconnect();
+  observer = null;
+  overlayCandidates.clear();
+  listeners.clear();
+  notifyScheduled = false;
+}
+
+/**
+ * Re-evaluate masks and passthrough for an attached webview immediately.
+ * Call after making a hidden webview visible so any mask changes that
+ * occurred while it was 0×0 (and skipped by Electrobun) sync right away.
+ */
+export function syncAutoMask(webview: AutoMaskWebview): void {
+  updaters.get(webview)?.();
+}
+
 /**
  * Start auto-masking `webview`. Its `masks` attribute must already contain
  * `maskSelectorFor(token)`. Returns a detach function.
@@ -314,10 +340,18 @@ function setToken(el: HTMLElement, token: string, on: boolean) {
 export function attachAutoMask(webview: AutoMaskWebview, token: string): () => void {
   let tagged = new Set<HTMLElement>();
   let signature = "";
+  let wasHidden = false;
 
   const update = () => {
     const r = webview.getBoundingClientRect();
     const hidden = r.width === 0 && r.height === 0;
+    // Whatever revealed the webview (BrowserPane, an ancestor leaving
+    // display:none, a split growing from 0×0), the native side may still
+    // hold the mask from before it was hidden: force one sync.
+    if (wasHidden && !hidden) signature = "\0reveal";
+    wasHidden = hidden;
+    // Before upgrade webviewId is undefined and the methods don't exist.
+    const ready = typeof webview.webviewId === "number";
     const { entries, wantsPassthrough } = hidden
       ? { entries: [] as MaskEntry[], wantsPassthrough: false }
       : computeMasks(webview, { x: r.x, y: r.y, width: r.width, height: r.height });
@@ -328,11 +362,19 @@ export function attachAutoMask(webview: AutoMaskWebview, token: string): () => v
     tagged = next;
 
     // Electrobun only re-sends masks when the webview's own rect changes,
-    // so force a sync whenever the mask geometry does.
-    const nextSignature = JSON.stringify(entries.map((e) => e.rect));
-    if (nextSignature !== signature) {
-      signature = nextSignature;
-      try { webview.syncDimensions(true); } catch {}
+    // so force a sync whenever the mask geometry does. Skip while hidden
+    // (0×0 rect) or before native init (webviewId not a number): Electrobun's
+    // OverlaySyncController drops 0×0 resizes, so advancing `signature`
+    // while hidden would leave a stale mask on the native webview when it
+    // becomes visible again at the same rect.
+    if (!hidden && ready) {
+      const nextSignature = JSON.stringify(entries.map((e) => e.rect));
+      if (nextSignature !== signature) {
+        try {
+          webview.syncDimensions(true);
+          signature = nextSignature;
+        } catch {}
+      }
     }
 
     // While hidden the pane owns passthrough; don't fight it. Otherwise
@@ -341,7 +383,7 @@ export function attachAutoMask(webview: AutoMaskWebview, token: string): () => v
     // BrowserPane resets passthrough itself whenever it shows the pane.
     if (
       !hidden &&
-      webview.webviewId !== null &&
+      ready &&
       (webview.passthroughEnabled ?? false) !== wantsPassthrough
     ) {
       try { webview.togglePassthrough(wantsPassthrough); } catch {}
@@ -350,13 +392,20 @@ export function attachAutoMask(webview: AutoMaskWebview, token: string): () => v
 
   ensureObserver();
   listeners.add(update);
+  updaters.set(webview, update);
   // Overlays can move or fade without a DOM mutation (animations, scroll).
   const timer = setInterval(update, POLL_INTERVAL_MS);
+  // Catch reveals (0×0 → visible) before paint instead of on the next poll.
+  const resizeObserver =
+    typeof ResizeObserver === "function" ? new ResizeObserver(() => update()) : null;
+  resizeObserver?.observe(webview);
   update();
 
   return () => {
     clearInterval(timer);
+    resizeObserver?.disconnect();
     listeners.delete(update);
+    updaters.delete(webview);
     for (const el of tagged) setToken(el, token, false);
     tagged.clear();
   };

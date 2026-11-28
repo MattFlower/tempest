@@ -25,13 +25,26 @@ export interface Manifest {
 
 const MANIFEST_PATH = join(LSP_INSTALL_DIR, "manifest.json");
 
+/**
+ * Tail of the per-file write lock, keyed by manifest path. Module-level
+ * (not per-instance) on purpose: the npm, github-release, and toolchain
+ * installers each hold their own ManifestStore but all write the same
+ * manifest.json, so the read-modify-write in `setServer` has to be
+ * serialized across instances or two installs finishing together lose
+ * one of the entries.
+ */
+const writeTails = new Map<string, Promise<void>>();
+
 function emptyManifest(): Manifest {
   return { version: 1, servers: {} };
 }
 
 export class ManifestStore {
+  /** `path` is overridable for tests; production code uses the default. */
+  constructor(private readonly path: string = MANIFEST_PATH) {}
+
   async read(): Promise<Manifest> {
-    const file = Bun.file(MANIFEST_PATH);
+    const file = Bun.file(this.path);
     if (!(await file.exists())) return emptyManifest();
     try {
       const data = (await file.json()) as unknown;
@@ -57,14 +70,29 @@ export class ManifestStore {
   }
 
   async write(manifest: Manifest): Promise<void> {
-    mkdirSync(dirname(MANIFEST_PATH), { recursive: true });
-    await Bun.write(MANIFEST_PATH, JSON.stringify(manifest, null, 2));
+    mkdirSync(dirname(this.path), { recursive: true });
+    await Bun.write(this.path, JSON.stringify(manifest, null, 2));
   }
 
-  /** Convenience: read, set one entry, write. */
-  async setServer(name: string, version: string): Promise<void> {
-    const m = await this.read();
-    m.servers[name] = version;
-    await this.write(m);
+  /**
+   * Read, set one entry, write — serialized against every other
+   * `setServer` on the same file (see `writeTails`). A failed write
+   * rejects for its own caller but doesn't poison later ones.
+   */
+  setServer(name: string, version: string): Promise<void> {
+    const prev = writeTails.get(this.path) ?? Promise.resolve();
+    const next = prev.then(async () => {
+      const m = await this.read();
+      m.servers[name] = version;
+      await this.write(m);
+    });
+    writeTails.set(
+      this.path,
+      next.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return next;
   }
 }

@@ -97,7 +97,7 @@ export class GithubReleaseInstaller {
 
     // Wipe + recreate the install root so old version's files don't
     // linger alongside new ones (especially relevant for tarballs that
-    // create version-named subdirs like `clangd_22.1.0/`).
+    // create version-named subdirs like `clangd_23.1.0/`).
     await rm(installRoot, { recursive: true, force: true });
     await mkdir(installRoot, { recursive: true });
 

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Codex tabs now show activity dots (Working / NeedsInput / Idle), driven by Codex's hook events through the same hook script and socket Claude uses. A pending Codex approval prompt shows as NeedsInput.
+- Codex tabs now get Tempest's `show_webpage`, `show_mermaid_diagram` and `show_markdown` MCP tools, honouring the same per-tool toggles as Claude.
+- Both are passed to Codex per launch as `-c` config overrides, so `~/.codex/config.toml` and `~/.codex/hooks.json` are never modified. Requires a Codex CLI with the hooks feature (verified on 0.166); on older versions the tab launches as before, without dots.
+
 ### Fixed
 
 - Language-server upgrades from GitHub releases (rust-analyzer, lua-language-server, clangd, marksman) no longer delete the installed version before the new one has downloaded. The new release is fetched and extracted into a staging directory and swapped in only on success. If the download fails — for example on first launch after an update while offline — Tempest keeps running the previously installed version and retries the upgrade the next time the server starts. (clangd's binary path includes its version, so it still reports the error, but the old install is left on disk.)

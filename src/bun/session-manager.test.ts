@@ -1,7 +1,9 @@
 import { afterAll, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AppConfig } from "../shared/ipc-types";
+import { buildCodexHooksToml } from "./hooks/codex-hook-config";
 import { HookSettingsBuilder } from "./hooks/hook-settings-builder";
 import { SessionManager } from "./session-manager";
 
@@ -156,6 +158,177 @@ describe("SessionManager.buildCodexCommand", () => {
     expect(resumeIdx).toBeGreaterThan(0);
     expect(idIdx).toBeGreaterThan(resumeIdx);
     expect(flagIdx).toBeGreaterThan(idIdx);
+  });
+
+  it("passes trusted hooks as a -c override when Codex reports their hashes", async () => {
+    mkdirSync(tmpRoot, { recursive: true });
+
+    const config: AppConfig = {
+      workspaceRoot: tmpRoot,
+      claudeArgs: [],
+      codexPath: "/bin/echo",
+      codexArgs: ["--flag"],
+    };
+
+    const probed: Array<{ codexPath: string; hooksToml: string; cwd: string }> = [];
+    const manager = new SessionManager(config, null, async (params) => {
+      probed.push(params);
+      return { "/<session-flags>/config.toml:stop:0:0": "sha256:feed" };
+    });
+    const { command } = await manager.buildCodexCommand({
+      workspacePath: tmpRoot,
+      sessionId: "abc-123",
+      withHooks: true,
+    });
+
+    expect(probed).toHaveLength(1);
+    expect(probed[0]!.codexPath).toBe("/bin/echo");
+    expect(probed[0]!.cwd).toBe(tmpRoot);
+    // The probe sees the hooks without any trust state.
+    expect(probed[0]!.hooksToml).not.toContain("trusted_hash");
+
+    const cmd = command[2]!;
+    const expected = buildCodexHooksToml(
+      HookSettingsBuilder.hookBinaryPath,
+      shellQuote(HookSettingsBuilder.socketPath),
+      { "/<session-flags>/config.toml:stop:0:0": "sha256:feed" },
+    );
+    expect(cmd).toContain(`${shellQuote("-c")} ${shellQuote(`hooks=${expected}`)}`);
+    expect(expected).toContain("tempest-hook.ts");
+    expect(expected).toContain('trusted_hash="sha256:feed"');
+    // After `resume <id>`, before user args.
+    expect(cmd.indexOf(shellQuote("abc-123"))).toBeLessThan(cmd.indexOf("hooks="));
+    expect(cmd.indexOf("hooks=")).toBeLessThan(cmd.indexOf(shellQuote("--flag")));
+    // Never bypass trust wholesale.
+    expect(cmd).not.toContain("dangerously-bypass-hook-trust");
+  });
+
+  it("launches without hooks when Codex cannot report trust hashes", async () => {
+    mkdirSync(tmpRoot, { recursive: true });
+
+    const config: AppConfig = {
+      workspaceRoot: tmpRoot,
+      claudeArgs: [],
+      codexPath: "/bin/echo",
+    };
+
+    for (const resolver of [
+      async () => null,
+      async () => {
+        throw new Error("boom");
+      },
+    ]) {
+      const manager = new SessionManager(config, null, resolver);
+      const { command } = await manager.buildCodexCommand({
+        workspacePath: tmpRoot,
+        withHooks: true,
+      });
+      expect(command[2]!).toBe(`exec ${shellQuote("/bin/echo")}`);
+    }
+  });
+
+  it("does not probe or add hooks unless withHooks is set", async () => {
+    mkdirSync(tmpRoot, { recursive: true });
+
+    let probes = 0;
+    const manager = new SessionManager(
+      { workspaceRoot: tmpRoot, claudeArgs: [], codexPath: "/bin/echo" },
+      null,
+      async () => {
+        probes++;
+        return null;
+      },
+    );
+    const { command } = await manager.buildCodexCommand({ workspacePath: tmpRoot });
+
+    expect(probes).toBe(0);
+    expect(command[2]!).not.toContain("hooks=");
+  });
+
+  it("injects the Tempest MCP server per invocation with the token in the environment", async () => {
+    mkdirSync(tmpRoot, { recursive: true });
+
+    const manager = new SessionManager(
+      { workspaceRoot: tmpRoot, claudeArgs: [], codexPath: "/bin/echo" },
+      null,
+      async () => ({ k: "sha256:1" }),
+    );
+    const { command } = await manager.buildCodexCommand({
+      workspacePath: tmpRoot,
+      withMcp: true,
+      mcpPort: 4242,
+      mcpToken: "s3cr3t-token",
+    });
+
+    const cmd = command[2]!;
+    const workspaceKey = createHash("sha256").update(tmpRoot).digest("hex").slice(0, 16);
+    expect(cmd).toContain(
+      shellQuote(
+        `mcp_servers.tempest-webpage={url="http://127.0.0.1:4242/mcp/${workspaceKey}",bearer_token_env_var="TEMPEST_MCP_TOKEN"}`,
+      ),
+    );
+    expect(cmd.startsWith(`TEMPEST_MCP_TOKEN=${shellQuote("s3cr3t-token")} exec `)).toBe(true);
+    // The token must only appear in the env assignment, never in codex's argv.
+    expect(cmd.split("s3cr3t-token")).toHaveLength(2);
+    // MCP alone must not switch hooks on.
+    expect(cmd).not.toContain("hooks=");
+  });
+
+  it("launches plain, without MCP, when the Codex probe fails (older Codex)", async () => {
+    mkdirSync(tmpRoot, { recursive: true });
+
+    const manager = new SessionManager(
+      { workspaceRoot: tmpRoot, claudeArgs: [], codexPath: "/bin/echo" },
+      null,
+      async () => null,
+    );
+    const { command } = await manager.buildCodexCommand({
+      workspacePath: tmpRoot,
+      withHooks: true,
+      withMcp: true,
+      mcpPort: 4242,
+      mcpToken: "s3cr3t-token",
+    });
+
+    expect(command[2]!).toBe(`exec ${shellQuote("/bin/echo")}`);
+  });
+
+  it("leaves Tempest hooks out when codexArgs defines its own hooks", async () => {
+    mkdirSync(tmpRoot, { recursive: true });
+
+    const manager = new SessionManager(
+      {
+        workspaceRoot: tmpRoot,
+        claudeArgs: [],
+        codexPath: "/bin/echo",
+        codexArgs: ["-c", "hooks.Stop=[]"],
+      },
+      null,
+      async () => ({ k: "sha256:1" }),
+    );
+    const { command } = await manager.buildCodexCommand({
+      workspacePath: tmpRoot,
+      withHooks: true,
+    });
+
+    expect(command[2]!).not.toContain("tempest-hook.ts");
+    expect(command[2]!).toContain(shellQuote("hooks.Stop=[]"));
+  });
+
+  it("skips MCP injection when the port or token is missing", async () => {
+    mkdirSync(tmpRoot, { recursive: true });
+
+    const manager = new SessionManager(
+      { workspaceRoot: tmpRoot, claudeArgs: [], codexPath: "/bin/echo" },
+      null,
+      async () => null,
+    );
+    const { command } = await manager.buildCodexCommand({
+      workspacePath: tmpRoot,
+      withMcp: true,
+    });
+
+    expect(command[2]!).toBe(`exec ${shellQuote("/bin/echo")}`);
   });
 
   it("injects configured Codex env vars from the keychain before exec", async () => {

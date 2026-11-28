@@ -19,6 +19,15 @@ export class SessionActivityTracker {
       this.activatedSessions.delete(event.pid);
       return;
     }
+    // Codex only: a tool finished or the model was called again, so any
+    // permission prompt is over. These only ever clear NeedsInput — one that
+    // arrives late (after an interrupt or stop) must not revive an idle tab.
+    if (event.eventType === "post_tool_use" || event.eventType === "model_request") {
+      if (this.sessions.get(event.pid) === ActivityState.NeedsInput) {
+        this.sessions.set(event.pid, ActivityState.Working);
+      }
+      return;
+    }
     // A user_prompt means real user input — activate the session
     if (event.eventType === "user_prompt") {
       this.activatedSessions.add(event.pid);
@@ -134,8 +143,6 @@ function activityStateFromEvent(eventType: string): ActivityState {
   switch (eventType) {
     case "user_prompt":
     case "pre_tool_use":
-    // Codex only: a tool finished, so any permission prompt for it is over.
-    case "post_tool_use":
       return ActivityState.Working;
     case "permission_request":
     case "permission_prompt":

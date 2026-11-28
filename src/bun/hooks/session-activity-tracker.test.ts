@@ -19,7 +19,14 @@ describe("SessionActivityTracker with Codex hook events", () => {
     expect(state()).toBe(ActivityState.NeedsInput);
     send("post_tool_use");
     expect(state()).toBe(ActivityState.Working);
+    send("permission_request");
+    send("model_request");
+    expect(state()).toBe(ActivityState.Working);
     send("stop");
+    expect(state()).toBe(ActivityState.Idle);
+    // A tool or model event landing after the turn ended must not revive it.
+    send("post_tool_use");
+    send("model_request");
     expect(state()).toBe(ActivityState.Idle);
     send("session_end");
     expect(state()).toBeUndefined();

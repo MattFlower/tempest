@@ -6,6 +6,7 @@ import type { AppConfig } from "../shared/ipc-types";
 import {
   buildCodexHooksToml,
   buildCodexMcpServerToml,
+  codexArgsOverrideHooks,
   CODEX_MCP_SERVER_NAME,
   CODEX_MCP_TOKEN_ENV,
   probeCodexHookTrust,
@@ -212,13 +213,28 @@ export class SessionManager {
       parts.push("resume", "--last");
     }
 
-    if (params.withHooks) {
-      const hooksToml = await this.buildTrustedCodexHooksToml(codexPath, params.workspacePath);
-      if (hooksToml) parts.push("-c", `hooks=${hooksToml}`);
+    const wantsMcp = !!(params.withMcp && params.mcpPort && params.mcpToken);
+    // A successful hook-trust probe is also the evidence that this Codex is
+    // recent enough for the MCP override; without it, launch plain.
+    const hooksToml =
+      params.withHooks || wantsMcp
+        ? await this.buildTrustedCodexHooksToml(codexPath, params.workspacePath)
+        : undefined;
+
+    if (params.withHooks && hooksToml) {
+      if (codexArgsOverrideHooks(this.config.codexArgs ?? [])) {
+        // The user's `-c hooks…` would change the hashes we just trusted, so
+        // Codex would skip our hooks anyway.
+        console.warn(
+          "[session] codexArgs overrides Codex hooks; launching without Tempest hooks (no activity dots)",
+        );
+      } else {
+        parts.push("-c", `hooks=${hooksToml}`);
+      }
     }
 
     const assignments: string[] = [];
-    if (params.withMcp && params.mcpPort && params.mcpToken) {
+    if (wantsMcp && hooksToml && params.mcpPort && params.mcpToken) {
       const serverToml = buildCodexMcpServerToml(
         params.mcpPort,
         mcpWorkspaceKey(params.workspacePath),

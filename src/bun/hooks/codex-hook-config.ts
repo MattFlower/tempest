@@ -1,3 +1,5 @@
+import { realpathSync, statSync } from "node:fs";
+
 // Per-invocation Codex configuration: hooks + MCP server, supplied entirely
 // through `codex -c key=value` overrides so Tempest never has to write to the
 // user's global ~/.codex/config.toml or ~/.codex/hooks.json.
@@ -13,8 +15,10 @@
 // hook on the machine, so it is deliberately not used.
 
 /** Codex hook event → the event type tempest-hook.ts reports on the socket. */
-export const CODEX_HOOK_EVENTS: ReadonlyArray<readonly [string, string]> = [
-  ["SessionStart", "session_start"],
+export const CODEX_HOOK_EVENTS: ReadonlyArray<readonly [string, string, string?]> = [
+  // Third element is a matcher. SessionStart also fires for compact / clear /
+  // fork; a mid-turn auto-compaction must not flip a working tab to Idle.
+  ["SessionStart", "session_start", "^(startup|resume)$"],
   ["SessionEnd", "session_end"],
   ["UserPromptSubmit", "user_prompt"],
   ["PreToolUse", "pre_tool_use"],
@@ -22,6 +26,9 @@ export const CODEX_HOOK_EVENTS: ReadonlyArray<readonly [string, string]> = [
   // Fires once an approved tool finishes, which is the only signal that
   // moves a tab from NeedsInput back to Working after a permission prompt.
   ["PostToolUse", "post_tool_use"],
+  // A denied tool emits no PostToolUse, but the model is always called again
+  // afterwards, so this also clears NeedsInput.
+  ["PreModelRequest", "model_request"],
   ["Stop", "stop"],
   // Esc-interrupt ends the turn without a Stop event.
   ["Interrupt", "stop"],
@@ -45,6 +52,19 @@ export type CodexHookTrustResolver = (params: {
   path?: string;
 }) => Promise<CodexHookTrust | null>;
 
+/** True when the user's own Codex args define hooks via `-c hooks…`. */
+export function codexArgsOverrideHooks(args: readonly string[]): boolean {
+  return args.some((arg, i) => {
+    const value =
+      arg === "-c" || arg === "--config"
+        ? args[i + 1]
+        : arg.startsWith("--config=")
+          ? arg.slice("--config=".length)
+          : undefined;
+    return value !== undefined && /^hooks\s*[.=]/.test(value);
+  });
+}
+
 /** TOML basic string. JSON string escapes are a subset of TOML's. */
 function tomlString(value: string): string {
   return JSON.stringify(value);
@@ -61,10 +81,11 @@ export function buildCodexHooksToml(
   socketArg: string,
   trust?: CodexHookTrust,
 ): string {
-  const entries = CODEX_HOOK_EVENTS.map(([codexEvent, eventType]) => {
+  const entries = CODEX_HOOK_EVENTS.map(([codexEvent, eventType, matcher]) => {
     const command = `${hookCommand} ${eventType} ${socketArg}`;
     const timeout = SHORT_TIMEOUT_EVENTS.has(codexEvent) ? 3 : HOOK_TIMEOUT_SEC;
-    return `${codexEvent}=[{hooks=[{type="command",command=${tomlString(command)},timeout=${timeout}}]}]`;
+    const matcherToml = matcher ? `matcher=${tomlString(matcher)},` : "";
+    return `${codexEvent}=[{${matcherToml}hooks=[{type="command",command=${tomlString(command)},timeout=${timeout}}]}]`;
   });
 
   if (trust && Object.keys(trust).length > 0) {
@@ -95,7 +116,31 @@ const PROBE_TIMEOUT_MS = 10_000;
  * old to support hooks, the probe times out, or the answer does not cover
  * every hook we defined — callers then launch without hooks.
  */
-export const probeCodexHookTrust: CodexHookTrustResolver = async ({
+export const probeCodexHookTrust: CodexHookTrustResolver = async (params) => {
+  // The hashes only change with the Codex binary or the hook definitions, so
+  // reuse them (and share one in-flight probe) across tab launches.
+  let cacheKey: string;
+  try {
+    const real = realpathSync(params.codexPath);
+    cacheKey = `${real}\0${statSync(real).mtimeMs}\0${params.hooksToml}`;
+  } catch {
+    return runCodexHookTrustProbe(params);
+  }
+  let pending = probeCache.get(cacheKey);
+  if (!pending) {
+    pending = runCodexHookTrustProbe(params);
+    probeCache.set(cacheKey, pending);
+    // Failures are not cached, so the next launch retries.
+    void pending.then((trust) => {
+      if (!trust) probeCache.delete(cacheKey);
+    });
+  }
+  return pending;
+};
+
+const probeCache = new Map<string, Promise<CodexHookTrust | null>>();
+
+const runCodexHookTrustProbe: CodexHookTrustResolver = async ({
   codexPath,
   hooksToml,
   cwd,

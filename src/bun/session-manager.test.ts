@@ -251,7 +251,7 @@ describe("SessionManager.buildCodexCommand", () => {
     const manager = new SessionManager(
       { workspaceRoot: tmpRoot, claudeArgs: [], codexPath: "/bin/echo" },
       null,
-      async () => null,
+      async () => ({ k: "sha256:1" }),
     );
     const { command } = await manager.buildCodexCommand({
       workspacePath: tmpRoot,
@@ -270,6 +270,49 @@ describe("SessionManager.buildCodexCommand", () => {
     expect(cmd.startsWith(`TEMPEST_MCP_TOKEN=${shellQuote("s3cr3t-token")} exec `)).toBe(true);
     // The token must only appear in the env assignment, never in codex's argv.
     expect(cmd.split("s3cr3t-token")).toHaveLength(2);
+    // MCP alone must not switch hooks on.
+    expect(cmd).not.toContain("hooks=");
+  });
+
+  it("launches plain, without MCP, when the Codex probe fails (older Codex)", async () => {
+    mkdirSync(tmpRoot, { recursive: true });
+
+    const manager = new SessionManager(
+      { workspaceRoot: tmpRoot, claudeArgs: [], codexPath: "/bin/echo" },
+      null,
+      async () => null,
+    );
+    const { command } = await manager.buildCodexCommand({
+      workspacePath: tmpRoot,
+      withHooks: true,
+      withMcp: true,
+      mcpPort: 4242,
+      mcpToken: "s3cr3t-token",
+    });
+
+    expect(command[2]!).toBe(`exec ${shellQuote("/bin/echo")}`);
+  });
+
+  it("leaves Tempest hooks out when codexArgs defines its own hooks", async () => {
+    mkdirSync(tmpRoot, { recursive: true });
+
+    const manager = new SessionManager(
+      {
+        workspaceRoot: tmpRoot,
+        claudeArgs: [],
+        codexPath: "/bin/echo",
+        codexArgs: ["-c", "hooks.Stop=[]"],
+      },
+      null,
+      async () => ({ k: "sha256:1" }),
+    );
+    const { command } = await manager.buildCodexCommand({
+      workspacePath: tmpRoot,
+      withHooks: true,
+    });
+
+    expect(command[2]!).not.toContain("tempest-hook.ts");
+    expect(command[2]!).toContain(shellQuote("hooks.Stop=[]"));
   });
 
   it("skips MCP injection when the port or token is missing", async () => {

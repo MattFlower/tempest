@@ -37,7 +37,7 @@ export interface GithubReleaseInstaller {
   kind: "github";
   /** GitHub repo as `owner/name`. Used to construct the release URL. */
   repo: string;
-  /** Pinned release tag (e.g. "2026-04-20" for rust-analyzer's date tags). */
+  /** Pinned release tag (e.g. "2026-11-23" for rust-analyzer's date tags). */
   tag: string;
   /** Per-platform asset filename. macOS-only for now; we throw on other
    *  platforms because Tempest is macOS-only. */
@@ -56,7 +56,7 @@ export interface GithubReleaseInstaller {
   /** Path to the binary, relative to the recipe's bin subdir, after
    *  extraction. For "none" / "gunzip" this is the resulting file's name;
    *  for "untar" / "unzip" it's where the binary lives inside the archive
-   *  (e.g. `bin/lua-language-server` or `clangd_22.1.0/bin/clangd`). */
+   *  (e.g. `bin/lua-language-server` or `clangd_23.1.0/bin/clangd`). */
   binary: string;
 }
 
@@ -77,7 +77,7 @@ export interface ToolchainInstaller {
    *  binary isn't found (e.g. "install Go from https://go.dev/dl/"). */
   toolchainHint?: string;
   /** Argv passed to the toolchain binary (e.g. ["install",
-   *  "golang.org/x/tools/gopls@v0.21.1"]). */
+   *  "golang.org/x/tools/gopls@v0.24.0"]). */
   args: string[];
   /** Env vars to add for the install command. The string `$LSP_INSTALL_DIR`
    *  is substituted with the absolute path to the install root at runtime
@@ -123,7 +123,7 @@ const RECIPES: ServerRecipe[] = [
     installer: {
       kind: "npm",
       package: "typescript-language-server",
-      version: "5.1.3",
+      version: "6.1.0",
       binary: "typescript-language-server",
       peers: [{ package: "typescript", version: "6.0.3" }],
     },
@@ -139,7 +139,7 @@ const RECIPES: ServerRecipe[] = [
     installer: {
       kind: "npm",
       package: "pyright",
-      version: "1.1.409",
+      version: "1.1.414",
       binary: "pyright-langserver",
     },
     args: ["--stdio"],
@@ -193,7 +193,7 @@ const RECIPES: ServerRecipe[] = [
     installer: {
       kind: "npm",
       package: "bash-language-server",
-      version: "5.6.0",
+      version: "5.8.1",
       binary: "bash-language-server",
     },
     args: ["start"],
@@ -206,7 +206,7 @@ const RECIPES: ServerRecipe[] = [
     installer: {
       kind: "npm",
       package: "yaml-language-server",
-      version: "1.22.0",
+      version: "2.0.0",
       binary: "yaml-language-server",
     },
     args: ["--stdio"],
@@ -236,7 +236,7 @@ const RECIPES: ServerRecipe[] = [
     installer: {
       kind: "github",
       repo: "rust-lang/rust-analyzer",
-      tag: "2026-04-20",
+      tag: "2026-11-23",
       asset: {
         "darwin-arm64": "rust-analyzer-aarch64-apple-darwin.gz",
         "darwin-x64": "rust-analyzer-x86_64-apple-darwin.gz",
@@ -258,10 +258,10 @@ const RECIPES: ServerRecipe[] = [
     installer: {
       kind: "github",
       repo: "LuaLS/lua-language-server",
-      tag: "3.18.2",
+      tag: "3.19.2",
       asset: {
-        "darwin-arm64": "lua-language-server-3.18.2-darwin-arm64.tar.gz",
-        "darwin-x64": "lua-language-server-3.18.2-darwin-x64.tar.gz",
+        "darwin-arm64": "lua-language-server-3.19.2-darwin-arm64.tar.gz",
+        "darwin-x64": "lua-language-server-3.19.2-darwin-x64.tar.gz",
       },
       extract: "untar",
       binary: "bin/lua-language-server",
@@ -273,20 +273,20 @@ const RECIPES: ServerRecipe[] = [
   // Note: same asset for both arches — clangd-mac-* is a fat binary that
   // runs on both Apple Silicon and Intel.
   // Zip extracts with a version-prefixed dir, so the binary lives at
-  // `clangd_22.1.0/bin/clangd` (NOT `bin/clangd`).
+  // `clangd_23.1.0/bin/clangd` (NOT `bin/clangd`).
   {
     name: "clangd",
     languageIds: ["c", "cpp"],
     installer: {
       kind: "github",
       repo: "clangd/clangd",
-      tag: "22.1.0",
+      tag: "23.1.0",
       asset: {
-        "darwin-arm64": "clangd-mac-22.1.0.zip",
-        "darwin-x64": "clangd-mac-22.1.0.zip",
+        "darwin-arm64": "clangd-mac-23.1.0.zip",
+        "darwin-x64": "clangd-mac-23.1.0.zip",
       },
       extract: "unzip",
-      binary: "clangd_22.1.0/bin/clangd",
+      binary: "clangd_23.1.0/bin/clangd",
     },
     args: [],
   },
@@ -318,10 +318,10 @@ const RECIPES: ServerRecipe[] = [
     languageIds: ["go"],
     installer: {
       kind: "toolchain",
-      version: "v0.21.1",
+      version: "v0.24.0",
       toolchain: "go",
       toolchainHint: "Install Go from https://go.dev/dl/",
-      args: ["install", "golang.org/x/tools/gopls@v0.21.1"],
+      args: ["install", "golang.org/x/tools/gopls@v0.24.0"],
       envOverrides: { GOBIN: "$LSP_INSTALL_DIR/bin" },
       binaryRelative: "bin/gopls",
     },

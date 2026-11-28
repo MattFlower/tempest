@@ -1,8 +1,8 @@
-# Tempest — Electrobun Rewrite
+# Tempest
 
 ## Overview
 
-Tempest is a macOS developer tool rewritten from Swift/SwiftUI to Electrobun/TypeScript.
+Tempest is a macOS developer tool built on Electrobun and TypeScript.
 Two-process architecture: Bun backend + React webview frontend, communicating via typed RPC.
 
 ## Tech Stack
@@ -20,9 +20,7 @@ npm package. It's a tarball URL pointing at a release on
 at `~/code/electrobun`). The fork is rebased on upstream `v1.18.1` and
 adds two things Tempest relies on: an `auto-mask` attribute on
 `<electrobun-webview>` for popups over native browser panes, and a
-re-sync bugfix in `OverlaySyncController`. (Traffic-light positioning
-via `setWindowButtonPosition` was previously a fork patch but has
-since landed in upstream — Tempest now consumes it directly.)
+re-sync bugfix in `OverlaySyncController`.
 
 Read `AI_DOCS/electrobun-fork.md` before changing anything that
 touches `<electrobun-webview>`, the bun-side electrobun APIs, or the
@@ -55,7 +53,9 @@ Tempest supports three terminal-hosted coding agents. Their integration depth di
 
 Codex session-id resolution is best-effort: if two Codex tabs launch in the same cwd within the fs-watch debounce window, their assignments can swap. Session lookup prefers tabs that don't yet have a resolved id.
 
-## Build: `bun x electrobun dev` (requires Bun >= 1.3.11)
+## Build
+
+`bun run dev` builds the Tailwind CSS, then runs `bun x electrobun dev`. Requires Bun >= 1.3.11.
 
 ## Changelog
 

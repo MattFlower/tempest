@@ -10,10 +10,11 @@ Cut a new release for Tempest. Follow these steps exactly.
 
 ## Step 1: Determine the version
 
-1. Read `CHANGELOG.md` and review the items under the `## Unreleased` section.
-2. If the Unreleased section has no meaningful entries (only empty headings), stop and tell the user there is nothing to release.
-3. Based on the scope of changes, suggest a version number following semver. Show the user the summary and your suggested version.
-4. Ask the user to confirm or provide a different version number. Do not proceed until confirmed.
+1. Check that you are in the main checkout, not a git worktree: if `git rev-parse --git-dir` and `git rev-parse --git-common-dir` print different paths, stop. Tell the user to run the release from the main checkout. In a worktree, the jj and git checks in Step 5 both fail, and `jj root` points at the main checkout's working copy.
+2. Read `CHANGELOG.md` and review the items under the `## Unreleased` section.
+3. If the Unreleased section has no meaningful entries (only empty headings), stop and tell the user there is nothing to release.
+4. Based on the scope of changes, suggest a version number following semver. Show the user the summary and your suggested version.
+5. Ask the user to confirm or provide a different version number. Do not proceed until confirmed.
 
 ## Step 2: Determine today's date
 
@@ -21,8 +22,8 @@ Run `date +%Y-%m-%d` to get today's date. Do not guess or hardcode the date.
 
 ## Step 3: Update CHANGELOG.md
 
-1. Replace `## Unreleased` with `## [VERSION] - YYYY-MM-DD` (using the confirmed version and today's date).
-2. Immediately after the new version heading and its content, add a fresh Unreleased section with empty subsections:
+1. Replace `## Unreleased` with `## [VERSION] - YYYY-MM-DD` (using the confirmed version and today's date). Under that heading, delete any `###` subsection that has no entries.
+2. Above the new version heading, add a fresh Unreleased section with empty subsections, so `## Unreleased` stays at the top of the changelog:
 
 ```
 ## Unreleased
@@ -64,7 +65,7 @@ Use the Edit tool for both changes.
 
 3. For **git** repos:
    ```
-   git add CHANGELOG.md
+   git add CHANGELOG.md electrobun.config.ts src/bun/pty-manager.ts
    git commit -m "Release VERSION"
    git push
    ```

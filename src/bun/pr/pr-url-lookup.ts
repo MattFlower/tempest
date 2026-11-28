@@ -18,7 +18,7 @@ export function parseGitHubRemote(remote: string): string | null {
   if (trimmed.startsWith("git@github.com:")) {
     const parts = trimmed.split(":");
     if (parts.length !== 2) return null;
-    const path = parts[1].replace(/\.git$/, "");
+    const path = parts[1]!.replace(/\.git$/, "");
     return path;
   }
 
@@ -29,7 +29,7 @@ export function parseGitHubRemote(remote: string): string | null {
     const components = url.pathname.split("/").filter(Boolean);
     if (components.length < 2) return null;
     const owner = components[0];
-    const repo = components[1].replace(/\.git$/, "");
+    const repo = components[1]!.replace(/\.git$/, "");
     return `${owner}/${repo}`;
   } catch {
     return null;

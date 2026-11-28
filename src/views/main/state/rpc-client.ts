@@ -57,7 +57,7 @@ function processTerminalOutput(id: string, data: string, seq: number) {
       }
       pending.clear();
       if (sorted.length > 0) {
-        nextExpectedSeq.set(id, sorted[sorted.length - 1] + 1);
+        nextExpectedSeq.set(id, sorted[sorted.length - 1]! + 1);
       }
     }
   }
@@ -156,8 +156,8 @@ function updateTabSessionId(node: any, terminalId: string, sessionId: string): a
     for (let i = 0; i < children.length; i++) {
       const updated = updateTabSessionId(children[i], terminalId, sessionId);
       if (updated !== null) {
-        if (newChildren === null) newChildren = children.slice();
-        newChildren[i] = updated;
+        newChildren ??= children.slice();
+        newChildren![i] = updated;
       }
     }
     if (newChildren === null) return null;
@@ -327,7 +327,9 @@ export async function openUrlInNewBrowserPane(
 }
 
 // Initialize RPC and Electroview
-const rpc = Electroview.defineRPC({
+// The RPC schema lives in shared/ipc-types and is applied at the `api`
+// wrapper below; Electrobun's own generic is left untyped (as on the bun side).
+const rpc = (Electroview.defineRPC as any)({
   maxRequestTime: 120_000, // native file dialogs block until user selects
   handlers: {
     requests: {
@@ -553,7 +555,7 @@ const rpc = Electroview.defineRPC({
                 }
               }
               if (!targetRepoId && store.repos.length > 0) {
-                targetRepoId = store.repos[0].id;
+                targetRepoId = store.repos[0]!.id;
               }
               if (targetRepoId) {
                 store.requestNewWorkspace(targetRepoId);

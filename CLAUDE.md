@@ -7,26 +7,29 @@ Two-process architecture: Bun backend + React webview frontend, communicating vi
 
 ## Tech Stack
 
-- **Framework:** Electrobun (private fork, see below) — Bun + native WebView.
+- **Framework:** Electrobun 2.x (upstream, see below) — Bun + native WebView.
 - **UI:** React 19 + Tailwind CSS 4 + Zustand
 - **Terminal:** xterm.js 6 with WebGL renderer + Bun.Terminal PTY
 - **Browser:** System webview (WKWebView on macOS) via `<electrobun-webview>`
 
-## Forked Electrobun
+## Electrobun 2.x
 
-The `electrobun` dependency in `package.json` is **not** the published
-npm package. It's a tarball URL pointing at a release on
-`MattFlower/electrobun` (branch `auto-mask-overlays`, local checkout
-at `~/code/electrobun`). The fork is rebased on upstream `v1.18.1` and
-adds two things Tempest relies on: an `auto-mask` attribute on
-`<electrobun-webview>` for popups over native browser panes, and a
-re-sync bugfix in `OverlaySyncController`.
+Tempest uses upstream `electrobun` from npm (no fork). In 2.x the npm
+package is only a bootstrap: the SDK, CLI and runtime are downloaded by
+its Hutch toolchain and projected into `.hutch/devkit/` (gitignored).
+`electrobun/main` and `electrobun/view` resolve from there, not from
+`node_modules` — `tsconfig.json` extends `.hutch/devkit/tsconfig.json`,
+so run `bun x electrobun sync` after a fresh clone or an Electrobun bump
+before type-checking. The app's bundled Bun runtime is pinned by the
+Electrobun release, independent of the Bun you have installed.
 
-Read `AI_DOCS/electrobun-fork.md` before changing anything that
-touches `<electrobun-webview>`, the bun-side electrobun APIs, or the
-native window chrome — and before answering questions about how the
-electrobun dependency is wired. Cutting a new fork release uses the
-runbook at `~/code/electrobun/RELEASING-TEMPEST-FORK.md`.
+Popups over native browser panes are handled by Tempest's own
+`src/views/main/components/browser/auto-mask.ts`, built on the public
+`masks` / `syncDimensions` / `togglePassthrough` webview API.
+
+Read `AI_DOCS/electrobun.md` before changing anything that touches
+`<electrobun-webview>`, the main-process Electrobun APIs, the build
+config, or the native window chrome.
 
 ## Key Architectural Rules
 
@@ -55,9 +58,11 @@ Codex hooks and MCP are injected per invocation with `-c` overrides (`src/bun/ho
 
 Codex session-id resolution is best-effort: if two Codex tabs launch in the same cwd within the fs-watch debounce window, their assignments can swap. Session lookup prefers tabs that don't yet have a resolved id.
 
+Codex zstd-compresses finished rollouts in place (`rollout-*.jsonl.zst`). All rollout readers go through `src/bun/history/codex-rollout-file.ts`, which handles both spellings; the live-session watcher deliberately ignores `.zst` files appearing (that is compression, not a new session).
+
 ## Build
 
-`bun run dev` builds the Tailwind CSS, then runs `bun x electrobun dev`. Requires Bun >= 1.3.11.
+`bun run dev` builds the Tailwind CSS, then runs `bun x electrobun dev`. Requires Bun >= 1.4.5. `bun run typecheck` and `bun test` should both pass before committing.
 
 ## Changelog
 

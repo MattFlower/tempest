@@ -9,12 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bun run typecheck`. The project now type-checks cleanly.
 - Codex tabs now show activity dots (Working / NeedsInput / Idle), driven by Codex's hook events through the same hook script and socket Claude uses. A pending Codex approval prompt shows as NeedsInput.
 - Codex tabs now get Tempest's `show_webpage`, `show_mermaid_diagram` and `show_markdown` MCP tools, honouring the same per-tool toggles as Claude.
 - Both are passed to Codex per launch as `-c` config overrides, so `~/.codex/config.toml` and `~/.codex/hooks.json` are never modified. Requires a Codex CLI with the hooks feature (verified on 0.166); on older versions the tab launches as before, without dots.
 
 ### Fixed
 
+- Codex history, search and session resume now read zstd-compressed rollouts (`rollout-*.jsonl.zst`), which current Codex versions use for finished sessions. Previously those sessions were invisible to Tempest.
+- Token usage in the footer works again: current `ccusage` moved the per-project `--instances` breakdown under `ccusage claude daily`, so the old invocation failed on every refresh.
+- Browser back/forward buttons now reflect real navigation state (`canGoBack()` / `canGoForward()` are async and were being treated as always true).
+- Onboarding's binary-check fallback now includes Codex.
 - Language-server upgrades from GitHub releases (rust-analyzer, lua-language-server, clangd, marksman) no longer delete the installed version before the new one has downloaded. The new release is fetched and extracted into a staging directory and swapped in only on success. If the download fails — for example on first launch after an update while offline — Tempest keeps running the previously installed version and retries the upgrade the next time the server starts. (clangd's binary path includes its version, so it still reports the error, but the old install is left on disk.)
 - The LSP install manifest no longer loses entries when language servers from different installers (npm, GitHub release, toolchain) finish installing at the same moment. A lost entry made Tempest reinstall that server on the next launch.
 - `/release` skill: the git path now commits the version bumps in `electrobun.config.ts` and `src/bun/pty-manager.ts` along with `CHANGELOG.md`. The fresh `## Unreleased` section now goes at the top of the changelog. Empty subsection headings are dropped from the released section. The skill now stops when run from a git worktree, where it couldn't tell jj from git. `CLAUDE.md` now names `bun run dev` as the build command, so the Tailwind CSS is built first.
@@ -22,9 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Moved from a private Electrobun fork (1.18.1) to upstream Electrobun 2.0.7. The fork's auto-mask behaviour (popups, dialogs and the command palette drawing over native browser panes, with click-outside dismissal) now lives in Tempest itself (`src/views/main/components/browser/auto-mask.ts`) on Electrobun's public webview API. The SDK now comes from the Hutch devkit (`.hutch/`, gitignored); see `AI_DOCS/electrobun.md`.
+- Upgraded Bun to 1.4.5 (local and release CI) and all direct dependencies to their latest versions, including majors: `mermaid` 12, `markdown-it` 15, `diff` 9, `@mdit-vue/plugin-frontmatter` 4, `monaco-editor` 0.58, React 19.3. `bun audit` reports no known vulnerabilities (was 38).
+- `bun.lock` is now the only lockfile. Removed the stale `package-lock.json` and the version-pinning `overrides` that had started holding transitive dependencies on vulnerable versions; added `.github/dependabot.yml` using the `bun` ecosystem so Dependabot updates the lockfile Bun actually reads.
 - Bumped the pinned language servers to current stable releases: `typescript-language-server` 5.1.3 → 6.1.0 (peer `typescript` stays on 6.0.3 — the server wraps `tsserver`, which the native TypeScript 7 no longer ships), `pyright` 1.1.409 → 1.1.414, `bash-language-server` 5.6.0 → 5.8.1, `yaml-language-server` 1.22.0 → 2.0.0, `rust-analyzer` 2026-04-20 → 2026-11-23, `lua-language-server` 3.18.2 → 3.19.2, `clangd` 22.1.0 → 23.1.0, and `gopls` v0.21.1 → v0.24.0. `vscode-langservers-extracted` (4.10.0), `dockerfile-language-server-nodejs` (0.15.0), and `marksman` (2026-02-08) were already on their latest releases. Note: `typescript-language-server` 6 requires Node.js ≥ 22.22.2 and `yaml-language-server` 2 requires Node.js ≥ 22.13 on `PATH` (previously Node 20 was enough). `gopls` v0.24.0 builds with Go 1.27 (v0.21.1 needed 1.25); an older Go downloads that toolchain automatically unless `GOTOOLCHAIN=local` is set, in which case the install fails until Go is upgraded.
 
 ### Removed
+
+- The Electrobun fork dependency and `AI_DOCS/electrobun-fork.md`.
 
 ## [0.24.0] - 2026-05-07
 

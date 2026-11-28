@@ -92,7 +92,7 @@ Grab the latest `Tempest.dmg` or `Tempest.zip` from the [GitHub Releases](https:
 ### Prerequisites
 
 - macOS
-- [Bun](https://bun.sh/) >= 1.3.11
+- [Bun](https://bun.sh/) >= 1.4.5
 
 ### Setup
 

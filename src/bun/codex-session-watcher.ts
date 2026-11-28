@@ -24,8 +24,9 @@ import {
   type FSWatcher,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join, basename, extname } from "node:path";
+import { join, basename } from "node:path";
 import { parseSessionHeader } from "./history/codex-jsonl-parser";
+import { isCompressedRollout, isRolloutFile, readRolloutHeadSync } from "./history/codex-rollout-file";
 import { extractSessionIdFromFilename } from "./history/codex-metadata-cache";
 
 export interface CodexRolloutDiscovery {
@@ -36,6 +37,8 @@ export interface CodexRolloutDiscovery {
 
 const HEADER_READ_CHUNK_BYTES = 16384;
 const MAX_HEADER_READ_BYTES = 1024 * 1024;
+/** Startup seeding opens at most this many compressed rollouts (newest first). */
+const MAX_SEED_COMPRESSED_ROLLOUTS = 300;
 
 export class CodexSessionWatcher {
   private readonly root: string;
@@ -76,7 +79,9 @@ export class CodexSessionWatcher {
         if (!filename) return;
         const short = String(filename);
         const base = basename(short);
-        if (!base.startsWith("rollout-") || extname(base) !== ".jsonl") return;
+        // A `.jsonl.zst` appearing is Codex compressing an old session,
+        // not a new session starting — never treat it as a discovery.
+        if (!isRolloutFile(base) || isCompressedRollout(base)) return;
         const fullPath = join(this.root, short);
         if (this.reported.has(fullPath)) return;
         this.handleRollout(fullPath);
@@ -178,14 +183,27 @@ export class CodexSessionWatcher {
     if (!existsSync(this.root)) return;
     const rollouts: Array<{ path: string; mtimeMs: number }> = [];
     walk(this.root, rollouts);
-    rollouts.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    // Newest first; the first rollout seen for a cwd is its latest.
+    rollouts.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    // Reading a compressed rollout's header means decompressing the whole
+    // file, and a long-lived Codex install has tens of thousands of them.
+    // This runs synchronously at startup, so only open the most recent
+    // ones — a tab that needs hydrating was used recently.
+    let compressedBudget = MAX_SEED_COMPRESSED_ROLLOUTS;
 
     for (const { path, mtimeMs } of rollouts) {
+      if (isCompressedRollout(path)) {
+        if (compressedBudget <= 0) continue;
+        compressedBudget--;
+      }
       const header = readHeader(path);
       if (!header || !header.cwd) continue;
       const sessionId = header.id ?? extractSessionIdFromFilename(path);
       if (!sessionId) continue;
-      this.latestByCwd.set(header.cwd, { sessionId, mtimeMs });
+      if (!this.latestByCwd.has(header.cwd)) {
+        this.latestByCwd.set(header.cwd, { sessionId, mtimeMs });
+      }
       this.reported.add(path);
     }
   }
@@ -195,6 +213,11 @@ function readHeader(
   filePath: string,
 ): ReturnType<typeof parseSessionHeader> | undefined {
   try {
+    if (isCompressedRollout(filePath)) {
+      const head = readRolloutHeadSync(filePath, MAX_HEADER_READ_BYTES);
+      const newline = head.indexOf(10);
+      return parseFirstLine(newline === -1 ? head : head.subarray(0, newline));
+    }
     const buf = new Uint8Array(MAX_HEADER_READ_BYTES);
     const fd = openSync(filePath, "r");
     let bytesRead = 0;
@@ -247,11 +270,7 @@ function walk(
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
       walk(full, out);
-    } else if (
-      entry.isFile() &&
-      entry.name.startsWith("rollout-") &&
-      extname(entry.name) === ".jsonl"
-    ) {
+    } else if (entry.isFile() && isRolloutFile(entry.name)) {
       try {
         const s = statSync(full);
         out.push({ path: full, mtimeMs: s.mtimeMs });

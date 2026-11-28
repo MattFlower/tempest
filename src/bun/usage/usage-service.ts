@@ -77,7 +77,9 @@ export function formatTokens(count: number): string {
 
 async function runCCUsage(since: string): Promise<Omit<UsageResponse, "isStale">> {
   const bunPath = process.execPath;
-  const args = [bunPath, "x", "ccusage@latest", "daily", "--json", "--since", since, "--instances"];
+  // Newer ccusage (20.x) made the top-level commands multi-agent and moved the
+  // per-project `--instances` breakdown under the `claude` subcommand.
+  const args = [bunPath, "x", "ccusage@latest", "claude", "daily", "--json", "--since", since, "--instances"];
 
   console.log("[usage] running: ccusage@latest");
 

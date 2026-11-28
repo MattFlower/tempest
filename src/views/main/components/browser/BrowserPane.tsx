@@ -11,6 +11,7 @@ import { useStore } from "../../state/store";
 import { ViewMode } from "../../../../shared/ipc-types";
 import { BrowserToolbar, FindBar } from "./BrowserToolbar";
 import { api } from "../../state/rpc-client";
+import { attachAutoMask, maskSelectorFor } from "./auto-mask";
 
 // Electrobun webview element type (system webview custom element)
 interface ElectrobunWebview extends HTMLElement {
@@ -19,12 +20,13 @@ interface ElectrobunWebview extends HTMLElement {
   goBack(): void;
   goForward(): void;
   reload(): void;
-  canGoBack(): boolean;
-  canGoForward(): boolean;
+  canGoBack(): Promise<boolean>;
+  canGoForward(): Promise<boolean>;
   findInPage(text: string, opts?: { forward?: boolean; matchCase?: boolean }): void;
   stopFindInPage(): void;
   toggleHidden(value?: boolean): void;
   togglePassthrough(value?: boolean): void;
+  syncDimensions(force?: boolean): void;
   executeJavascript(js: string): void;
   on(event: string, handler: (...args: any[]) => void): void;
 }
@@ -125,7 +127,7 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
   //
   // Note: we intentionally do NOT check `overlayCount` here. The native
   // overlay is kept visible while popups/dialogs/palettes are open and the
-  // auto-mask system (Electrobun fork) cuts holes where the host HTML popup
+  // auto-mask system (./auto-mask.ts) cuts holes where the host HTML popup
   // content lives. The old "hide the whole browser" behavior was a workaround
   // for not having auto-mask and is no longer needed.
   const isTrulyVisible = useStore((s) => {
@@ -191,11 +193,20 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
     const el = document.getElementById(webviewId) as ElectrobunWebview | null;
     if (!el) return;
     webviewRef.current = el;
+    let cancelled = false;
+    const detachAutoMask = attachAutoMask(el, webviewId);
 
     const updateNavState = () => {
+      // Both are async RPC round-trips to the native side. The calls can
+      // also throw synchronously if the element isn't ready yet.
       try {
-        setCanGoBack(el.canGoBack());
-        setCanGoForward(el.canGoForward());
+        Promise.all([el.canGoBack(), el.canGoForward()])
+          .then(([back, forward]) => {
+            if (cancelled) return;
+            setCanGoBack(back);
+            setCanGoForward(forward);
+          })
+          .catch(() => {});
       } catch {
         // Methods may not be available yet
       }
@@ -300,7 +311,6 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
     // overlay creation. toggleHidden() is a no-op when called before
     // initWebview sets webviewId (connectedCallback → rAF → initWebview).
     // A double-rAF ensures we re-apply visibility AFTER the overlay exists.
-    let cancelled = false;
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
         if (cancelled) return;
@@ -319,7 +329,10 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
       });
     });
 
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      detachAutoMask();
+    };
   }, [webviewId, mounted]);
 
   // Keyboard shortcut: Cmd+F for find
@@ -500,13 +513,14 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
         />
       )}
 
-      {/* @ts-ignore — electrobun-webview is a custom element */}
       {mounted && (
         <electrobun-webview
           id={webviewId}
           src={tab.browserURL || "about:blank"}
-          style={{ flex: 1, width: "100%", minHeight: 0 }}
-          auto-mask=""
+          // Transparent so mask holes reveal the host page rather than
+          // the element's default white background.
+          style={{ flex: 1, width: "100%", minHeight: 0, background: "transparent" }}
+          masks={maskSelectorFor(webviewId)}
         />
       )}
     </div>

@@ -36,6 +36,9 @@ export interface Rect {
 export interface AutoMaskWebview extends HTMLElement {
   syncDimensions(force?: boolean): void;
   togglePassthrough(value?: boolean): void;
+  /** Null until the native webview exists; toggles are no-ops before that. */
+  webviewId?: number | null;
+  passthroughEnabled?: boolean;
 }
 
 /** CSS selector to put in the webview's `masks` attribute. */
@@ -114,11 +117,21 @@ function isVisible(el: HTMLElement): boolean {
   if (!el.isConnected) return false;
   // checkVisibility walks ancestors and respects opacity, which matters
   // because Tempest keeps hidden workspaces mounted behind opacity-0.
-  return el.checkVisibility({
-    opacityProperty: true,
-    visibilityProperty: true,
-    contentVisibilityAuto: true,
-  });
+  if (typeof el.checkVisibility === "function") {
+    return el.checkVisibility({
+      opacityProperty: true,
+      visibilityProperty: true,
+      contentVisibilityAuto: true,
+    });
+  }
+  // WebKit before Safari 17.4 has no checkVisibility: walk ancestors.
+  for (let cur: HTMLElement | null = el; cur; cur = cur.parentElement) {
+    const cs = getComputedStyle(cur);
+    if (cs.display === "none") return false;
+    if (cs.visibility === "hidden" || cs.visibility === "collapse") return false;
+    if (parseFloat(cs.opacity) === 0) return false;
+  }
+  return true;
 }
 
 function scanSubtree(root: Element) {
@@ -171,8 +184,11 @@ function ensureObserver() {
           if (now) overlayCandidates.add(el);
           else overlayCandidates.delete(el);
         }
-        // A class/style change can also show, hide or move an overlay.
-        changed = true;
+        // Only a candidate's own class/style change is worth an immediate
+        // recompute (it may have been shown, hidden or moved). Everything
+        // else — xterm restyling on every keystroke, hover classes — is
+        // left to the poll, so we don't force layout on every frame.
+        if (was || now) changed = true;
       }
     }
     if (changed) scheduleNotify();
@@ -257,14 +273,22 @@ function computeMasks(webview: HTMLElement, view: Rect) {
     const overlapping = collected.filter((e) => rectsOverlap(e.rect, view));
     if (coversWebview) {
       wantsPassthrough = true;
-    } else if (
-      overlapping.length > 0 &&
-      getComputedStyle(el).pointerEvents !== "none"
-    ) {
+    } else if (!wantsPassthrough && collected.length > 0) {
       // Interactive popover (dropdown, menu): its outside-click handler
-      // listens on the host document. Decorative pointer-events:none
+      // listens on the host document, so a click on the browser has to
+      // reach the host. That holds for a `fixed` popover anywhere on
+      // screen (Tempest's menus are all `fixed`), and for an `absolute`
+      // one only when it sits over this webview — absolutely positioned
+      // layout elsewhere (xterm layers in a neighbouring pane) must not
+      // make the browser unclickable. Decorative pointer-events:none
       // tooltips leave the browser interactive.
-      wantsPassthrough = true;
+      const cs = getComputedStyle(el);
+      if (
+        cs.pointerEvents !== "none" &&
+        (overlapping.length > 0 || cs.position === "fixed")
+      ) {
+        wantsPassthrough = true;
+      }
     }
     entries.push(...overlapping);
   }
@@ -290,7 +314,6 @@ function setToken(el: HTMLElement, token: string, on: boolean) {
 export function attachAutoMask(webview: AutoMaskWebview, token: string): () => void {
   let tagged = new Set<HTMLElement>();
   let signature = "";
-  let autoPassthrough = false;
 
   const update = () => {
     const r = webview.getBoundingClientRect();
@@ -312,11 +335,15 @@ export function attachAutoMask(webview: AutoMaskWebview, token: string): () => v
       try { webview.syncDimensions(true); } catch {}
     }
 
-    if (hidden) {
-      // While hidden the pane owns passthrough; don't fight it.
-      autoPassthrough = false;
-    } else if (wantsPassthrough !== autoPassthrough) {
-      autoPassthrough = wantsPassthrough;
+    // While hidden the pane owns passthrough; don't fight it. Otherwise
+    // compare against the element's real state rather than a shadow flag:
+    // togglePassthrough is a no-op until the native webview exists, and
+    // BrowserPane resets passthrough itself whenever it shows the pane.
+    if (
+      !hidden &&
+      webview.webviewId !== null &&
+      (webview.passthroughEnabled ?? false) !== wantsPassthrough
+    ) {
       try { webview.togglePassthrough(wantsPassthrough); } catch {}
     }
   };

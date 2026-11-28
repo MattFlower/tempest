@@ -20,7 +20,15 @@ import {
 import { homedir } from "node:os";
 import { join, relative, dirname } from "node:path";
 import { parseLine } from "./codex-jsonl-parser";
-import { isRolloutFile, readRolloutHeadSync, rolloutStem } from "./codex-rollout-file";
+import {
+  isCompressedRollout,
+  isRolloutFile,
+  readRolloutHeadSync,
+  rolloutStem,
+} from "./codex-rollout-file";
+
+/** Max time one scan() spends decompressing not-yet-indexed rollouts. */
+const COMPRESSED_SCAN_BUDGET_MS = 250;
 import { CODEX_HISTORY_CACHE_FILE } from "../config/paths";
 
 export interface CodexCachedSession {
@@ -92,6 +100,15 @@ export class CodexHistoryMetadataCache {
 
     const rolloutPaths: string[] = [];
     this.walkForRollouts(this.sessionsDir, rolloutPaths);
+    // Paths are YYYY/MM/DD/rollout-<ts>-…, so reverse lexical order is
+    // newest first — which is the order to spend the budget below in.
+    rolloutPaths.sort().reverse();
+
+    // Indexing a compressed rollout means decompressing all of it, and scan()
+    // is synchronous. Bound that work per scan; rollouts left over are
+    // picked up by later scans (the store rescans on a timer), so a large
+    // history fills in newest-first instead of freezing the app once.
+    const compressedDeadline = performance.now() + COMPRESSED_SCAN_BUDGET_MS;
 
     for (const filePath of rolloutPaths) {
       const sessionId = relative(this.sessionsDir, filePath);
@@ -114,6 +131,10 @@ export class CodexHistoryMetadataCache {
       ) {
         newEntries.set(sessionId, existing);
         newPathIndex.set(existing.filePath, sessionId);
+        continue;
+      }
+
+      if (isCompressedRollout(filePath) && performance.now() > compressedDeadline) {
         continue;
       }
 

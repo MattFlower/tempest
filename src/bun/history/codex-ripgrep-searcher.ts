@@ -9,10 +9,22 @@
 
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { PathResolver } from "../config/path-resolver";
 import { parseRipgrepJSON } from "./ripgrep-searcher";
 import { ROLLOUT_GLOB } from "./codex-rollout-file";
+
+/** PATH for the rg child: rg's own directory and the usual tool dirs first. */
+function searchPath(rgPath: string): string {
+  const dirs = [
+    dirname(rgPath),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/opt/local/bin",
+    ...(process.env.PATH ?? "").split(delimiter),
+  ].filter(Boolean);
+  return [...new Set(dirs)].join(delimiter);
+}
 
 export class CodexRipgrepSearcher {
   private readonly sessionsDir: string;
@@ -62,7 +74,7 @@ export class CodexRipgrepSearcher {
           "--max-count",
           "3",
           // Newer Codex zstd-compresses rollouts; --search-zip has rg
-          // decompress them (via the `zstd` binary, when installed).
+          // decompress them by running the `zstd` binary from PATH.
           "--search-zip",
           "--glob",
           ROLLOUT_GLOB,
@@ -73,6 +85,9 @@ export class CodexRipgrepSearcher {
         {
           stdout: "pipe",
           stderr: "ignore",
+          // A Finder-launched app has a minimal PATH; make sure rg can
+          // find a Homebrew/MacPorts `zstd` next to itself.
+          env: { ...process.env, PATH: searchPath(this.rgPath) },
         },
       );
 

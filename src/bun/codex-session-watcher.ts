@@ -37,6 +37,8 @@ export interface CodexRolloutDiscovery {
 
 const HEADER_READ_CHUNK_BYTES = 16384;
 const MAX_HEADER_READ_BYTES = 1024 * 1024;
+/** Startup seeding opens at most this many compressed rollouts (newest first). */
+const MAX_SEED_COMPRESSED_ROLLOUTS = 300;
 
 export class CodexSessionWatcher {
   private readonly root: string;
@@ -181,14 +183,27 @@ export class CodexSessionWatcher {
     if (!existsSync(this.root)) return;
     const rollouts: Array<{ path: string; mtimeMs: number }> = [];
     walk(this.root, rollouts);
-    rollouts.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    // Newest first; the first rollout seen for a cwd is its latest.
+    rollouts.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    // Reading a compressed rollout's header means decompressing the whole
+    // file, and a long-lived Codex install has tens of thousands of them.
+    // This runs synchronously at startup, so only open the most recent
+    // ones — a tab that needs hydrating was used recently.
+    let compressedBudget = MAX_SEED_COMPRESSED_ROLLOUTS;
 
     for (const { path, mtimeMs } of rollouts) {
+      if (isCompressedRollout(path)) {
+        if (compressedBudget <= 0) continue;
+        compressedBudget--;
+      }
       const header = readHeader(path);
       if (!header || !header.cwd) continue;
       const sessionId = header.id ?? extractSessionIdFromFilename(path);
       if (!sessionId) continue;
-      this.latestByCwd.set(header.cwd, { sessionId, mtimeMs });
+      if (!this.latestByCwd.has(header.cwd)) {
+        this.latestByCwd.set(header.cwd, { sessionId, mtimeMs });
+      }
       this.reported.add(path);
     }
   }

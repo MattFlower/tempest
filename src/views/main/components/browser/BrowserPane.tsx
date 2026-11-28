@@ -197,16 +197,19 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
     const detachAutoMask = attachAutoMask(el, webviewId);
 
     const updateNavState = () => {
-      // Both are async RPC round-trips to the native side.
-      Promise.all([el.canGoBack(), el.canGoForward()])
-        .then(([back, forward]) => {
-          if (cancelled) return;
-          setCanGoBack(back);
-          setCanGoForward(forward);
-        })
-        .catch(() => {
-          // Methods may not be available yet
-        });
+      // Both are async RPC round-trips to the native side. The calls can
+      // also throw synchronously if the element isn't ready yet.
+      try {
+        Promise.all([el.canGoBack(), el.canGoForward()])
+          .then(([back, forward]) => {
+            if (cancelled) return;
+            setCanGoBack(back);
+            setCanGoForward(forward);
+          })
+          .catch(() => {});
+      } catch {
+        // Methods may not be available yet
+      }
     };
 
     const extractUrl = (event: any): string => {

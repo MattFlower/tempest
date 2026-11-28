@@ -1,5 +1,4 @@
 import { createRoot } from "react-dom/client";
-import "./styles/global.css";
 import { App } from "./App";
 
 // Initialize RPC client (side-effect: sets up Electroview + message handlers)

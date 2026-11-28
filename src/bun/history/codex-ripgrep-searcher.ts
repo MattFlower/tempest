@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { PathResolver } from "../config/path-resolver";
 import { parseRipgrepJSON } from "./ripgrep-searcher";
+import { ROLLOUT_GLOB } from "./codex-rollout-file";
 
 export class CodexRipgrepSearcher {
   private readonly sessionsDir: string;
@@ -60,8 +61,11 @@ export class CodexRipgrepSearcher {
           "-i",
           "--max-count",
           "3",
+          // Newer Codex zstd-compresses rollouts; --search-zip has rg
+          // decompress them (via the `zstd` binary, when installed).
+          "--search-zip",
           "--glob",
-          "rollout-*.jsonl",
+          ROLLOUT_GLOB,
           "--",
           query,
           ...existing,

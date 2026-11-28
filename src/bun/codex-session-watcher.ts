@@ -24,8 +24,9 @@ import {
   type FSWatcher,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join, basename, extname } from "node:path";
+import { join, basename } from "node:path";
 import { parseSessionHeader } from "./history/codex-jsonl-parser";
+import { isCompressedRollout, isRolloutFile, readRolloutHeadSync } from "./history/codex-rollout-file";
 import { extractSessionIdFromFilename } from "./history/codex-metadata-cache";
 
 export interface CodexRolloutDiscovery {
@@ -76,7 +77,9 @@ export class CodexSessionWatcher {
         if (!filename) return;
         const short = String(filename);
         const base = basename(short);
-        if (!base.startsWith("rollout-") || extname(base) !== ".jsonl") return;
+        // A `.jsonl.zst` appearing is Codex compressing an old session,
+        // not a new session starting — never treat it as a discovery.
+        if (!isRolloutFile(base) || isCompressedRollout(base)) return;
         const fullPath = join(this.root, short);
         if (this.reported.has(fullPath)) return;
         this.handleRollout(fullPath);
@@ -195,6 +198,11 @@ function readHeader(
   filePath: string,
 ): ReturnType<typeof parseSessionHeader> | undefined {
   try {
+    if (isCompressedRollout(filePath)) {
+      const head = readRolloutHeadSync(filePath, MAX_HEADER_READ_BYTES);
+      const newline = head.indexOf(10);
+      return parseFirstLine(newline === -1 ? head : head.subarray(0, newline));
+    }
     const buf = new Uint8Array(MAX_HEADER_READ_BYTES);
     const fd = openSync(filePath, "r");
     let bytesRead = 0;
@@ -247,11 +255,7 @@ function walk(
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
       walk(full, out);
-    } else if (
-      entry.isFile() &&
-      entry.name.startsWith("rollout-") &&
-      extname(entry.name) === ".jsonl"
-    ) {
+    } else if (entry.isFile() && isRolloutFile(entry.name)) {
       try {
         const s = statSync(full);
         out.push({ path: full, mtimeMs: s.mtimeMs });

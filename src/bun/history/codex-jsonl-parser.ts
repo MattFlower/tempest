@@ -2,7 +2,8 @@
 // Codex JSONL Parser — parses OpenAI Codex session rollouts.
 //
 // Codex writes one record per line under
-// `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl`. The
+// `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl` (newer
+// versions zstd-compress these to `.jsonl.zst`). The
 // envelope shape we handle:
 //
 //   {"type":"session_meta","id":<uuid>,"timestamp":...,"cwd":...}
@@ -21,6 +22,7 @@
 // ============================================================
 
 import type { ParsedMessage, ToolCallInfo } from "./jsonl-parser";
+import { readRolloutText } from "./codex-rollout-file";
 
 export type { ParsedMessage, ToolCallInfo };
 
@@ -147,8 +149,7 @@ export function parseLine(line: string): ParseResult {
 
 /** Parse an entire Codex JSONL file into ordered ParsedMessages. */
 export async function parseFile(filePath: string): Promise<ParsedMessage[]> {
-  const file = Bun.file(filePath);
-  const text = await file.text();
+  const text = await readRolloutText(filePath);
   const lines = text.split("\n");
   const parsed: ParsedMessage[] = [];
 

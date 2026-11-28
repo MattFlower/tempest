@@ -9,14 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bun run typecheck`. The project now type-checks cleanly.
+
 ### Fixed
 
+- Codex history, search and session resume now read zstd-compressed rollouts (`rollout-*.jsonl.zst`), which current Codex versions use for finished sessions. Previously those sessions were invisible to Tempest.
+- Token usage in the footer works again: current `ccusage` moved the per-project `--instances` breakdown under `ccusage claude daily`, so the old invocation failed on every refresh.
+- Browser back/forward buttons now reflect real navigation state (`canGoBack()` / `canGoForward()` are async and were being treated as always true).
+- Onboarding's binary-check fallback now includes Codex.
 - `/release` skill: the git path now commits the version bumps in `electrobun.config.ts` and `src/bun/pty-manager.ts` along with `CHANGELOG.md`. The fresh `## Unreleased` section now goes at the top of the changelog. Empty subsection headings are dropped from the released section. The skill now stops when run from a git worktree, where it couldn't tell jj from git. `CLAUDE.md` now names `bun run dev` as the build command, so the Tailwind CSS is built first.
 - Synced `bun.lock` with `package-lock.json` and closed out remaining Dependabot alerts: `mermaid` (11.13.0 → 11.16.0, fixes Gantt-chart infinite loop and CSS/HTML injection), `dompurify` (3.4.2 → 3.4.11, fixes 7 sanitization-bypass/XSS advisories), and added `overrides` pinning `basic-ftp` (5.3.1), `ip-address` (10.2.0), and `linkify-it` (5.0.1) so their fixed versions apply even where they're nested transitive dependencies. Dependabot's security PRs only update `package-lock.json`, which isn't the lockfile `bun install` reads, so merging them alone left the installed dependency tree unpatched.
 
 ### Changed
 
+- Moved from a private Electrobun fork (1.18.1) to upstream Electrobun 2.0.7. The fork's auto-mask behaviour (popups, dialogs and the command palette drawing over native browser panes, with click-outside dismissal) now lives in Tempest itself (`src/views/main/components/browser/auto-mask.ts`) on Electrobun's public webview API. The SDK now comes from the Hutch devkit (`.hutch/`, gitignored); see `AI_DOCS/electrobun.md`.
+- Upgraded Bun to 1.4.5 (local and release CI) and all direct dependencies to their latest versions, including majors: `mermaid` 12, `markdown-it` 15, `diff` 9, `@mdit-vue/plugin-frontmatter` 4, `monaco-editor` 0.58, React 19.3. `bun audit` reports no known vulnerabilities (was 38).
+- `bun.lock` is now the only lockfile. Removed the stale `package-lock.json` and the version-pinning `overrides` that had started holding transitive dependencies on vulnerable versions; added `.github/dependabot.yml` using the `bun` ecosystem so Dependabot updates the lockfile Bun actually reads.
+
 ### Removed
+
+- The Electrobun fork dependency and `AI_DOCS/electrobun-fork.md`.
 
 ## [0.24.0] - 2026-05-07
 

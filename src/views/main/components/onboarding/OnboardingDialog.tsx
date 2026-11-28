@@ -60,7 +60,7 @@ export function OnboardingDialog({ defaultRoot, onComplete }: OnboardingDialogPr
       setBinaries(result);
       setChecking(false);
     }).catch(() => {
-      setBinaries({ git: false, jj: false, claude: false, gh: false });
+      setBinaries({ git: false, jj: false, claude: false, gh: false, codex: false });
       setChecking(false);
     });
   }, []);

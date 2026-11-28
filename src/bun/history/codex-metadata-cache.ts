@@ -15,13 +15,12 @@ import {
   readdirSync,
   statSync,
   existsSync,
-  openSync,
-  readSync,
-  closeSync,
+  type Dirent,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join, basename, extname, relative, dirname } from "node:path";
+import { join, relative, dirname } from "node:path";
 import { parseLine } from "./codex-jsonl-parser";
+import { isRolloutFile, readRolloutHeadSync, rolloutStem } from "./codex-rollout-file";
 import { CODEX_HISTORY_CACHE_FILE } from "../config/paths";
 
 export interface CodexCachedSession {
@@ -197,9 +196,9 @@ export class CodexHistoryMetadataCache {
     }
   }
 
-  /** Depth-first walk collecting rollout-*.jsonl files. */
+  /** Depth-first walk collecting rollout-*.jsonl[.zst] files. */
   private walkForRollouts(root: string, out: string[]): void {
-    let entries: ReturnType<typeof readdirSync>;
+    let entries: Dirent[];
     try {
       entries = readdirSync(root, { withFileTypes: true });
     } catch {
@@ -213,12 +212,7 @@ export class CodexHistoryMetadataCache {
       if (entry.isDirectory()) {
         this.walkForRollouts(full, out);
       } else if (entry.isFile()) {
-        if (
-          extname(entry.name) === ".jsonl" &&
-          basename(entry.name).startsWith("rollout-")
-        ) {
-          out.push(full);
-        }
+        if (isRolloutFile(entry.name)) out.push(full);
       }
     }
   }
@@ -231,15 +225,7 @@ export class CodexHistoryMetadataCache {
   } {
     let text: string;
     try {
-      const buffer = new Uint8Array(262144);
-      const fd = openSync(filePath, "r");
-      let bytesRead = 0;
-      try {
-        bytesRead = readSync(fd, buffer, 0, 262144, 0);
-      } finally {
-        closeSync(fd);
-      }
-      text = new TextDecoder().decode(buffer.subarray(0, bytesRead));
+      text = new TextDecoder().decode(readRolloutHeadSync(filePath, 262144));
     } catch {
       return {};
     }
@@ -291,7 +277,7 @@ export class CodexHistoryMetadataCache {
 export function extractSessionIdFromFilename(
   filePath: string,
 ): string | undefined {
-  const base = basename(filePath, ".jsonl");
+  const base = rolloutStem(filePath);
   // Pattern: rollout-<timestamp>-<uuid>
   const match = /rollout-.+?-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(
     base,

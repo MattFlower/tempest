@@ -9,7 +9,7 @@ import { VCSType } from "../shared/ipc-types";
 import { readdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { homedir, networkInterfaces } from "node:os";
-import { BrowserWindow, BrowserView, ApplicationMenu, Utils } from "electrobun/bun";
+import { BrowserWindow, BrowserView, ApplicationMenu, Utils } from "electrobun/main";
 import { PtyManager } from "./pty-manager";
 import { SessionManager } from "./session-manager";
 import { MacKeychain, isValidEnvVarName } from "./keychain";

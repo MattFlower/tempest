@@ -1,4 +1,4 @@
-import type { ElectrobunConfig } from "electrobun/bun";
+import type { ElectrobunConfig } from "electrobun/main";
 
 export default {
   app: {
@@ -21,6 +21,9 @@ export default {
     copy: {
       "node_modules/@xterm/xterm/css/xterm.css": "views/main/xterm.css",
       "src/views/main/styles/tailwind.css": "views/main/tailwind.css",
+      // Copied rather than imported from index.tsx: Electrobun 2's view
+      // bundler names every entry output index.js, so a CSS import collides.
+      "src/views/main/styles/global.css": "views/main/index.css",
       "src/views/main/index.html": "views/main/index.html",
       "src/bun/hooks/tempest-hook.ts": "bun/tempest-hook.ts",
       "src/bun/hooks/tempest-channel.ts": "bun/tempest-channel.ts",

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Codex tabs now show activity dots (Working / NeedsInput / Idle), driven by Codex's hook events through the same hook script and socket Claude uses. A pending Codex approval prompt shows as NeedsInput.
+- Codex tabs now get Tempest's `show_webpage`, `show_mermaid_diagram` and `show_markdown` MCP tools, honouring the same per-tool toggles as Claude.
+- Both are passed to Codex per launch as `-c` config overrides, so `~/.codex/config.toml` and `~/.codex/hooks.json` are never modified. Requires a Codex CLI with the hooks feature (verified on 0.166); on older versions the tab launches as before, without dots.
+
 ### Fixed
 
 - `/release` skill: the git path now commits the version bumps in `electrobun.config.ts` and `src/bun/pty-manager.ts` along with `CHANGELOG.md`. The fresh `## Unreleased` section now goes at the top of the changelog. Empty subsection headings are dropped from the released section. The skill now stops when run from a git worktree, where it couldn't tell jj from git. `CLAUDE.md` now names `bun run dev` as the build command, so the Tailwind CSS is built first.

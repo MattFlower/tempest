@@ -45,11 +45,13 @@ Tempest supports three terminal-hosted coding agents. Their integration depth di
 | Resume prior session on restart | PID file (`~/.claude/sessions/{pid}.json`) | Extension reports path via hook socket | fs watcher on `~/.codex/sessions/`, matched by cwd |
 | History viewer (list / search / view) | Yes | Yes | Yes |
 | AI Context in VCS (edits for a file) | Yes | Yes | Yes |
-| Per-session MCP tool injection (`show_webpage`, `show_mermaid_diagram`, `show_markdown`) | Yes (`--mcp-config`) | — | **No** — Codex reads MCP from `~/.codex/config.toml` globally |
+| Per-session MCP tool injection (`show_webpage`, `show_mermaid_diagram`, `show_markdown`) | Yes (`--mcp-config`) | — | Yes (`-c mcp_servers.tempest-webpage=…`, token via `TEMPEST_MCP_TOKEN` env) |
 | Plan mode | Yes (`--permission-mode plan`) | — | **No** |
-| Activity dots (Working / NeedsInput / Idle) | Yes, via hook events | Partial, via Pi extension | **No** — Codex has no hook/extension API |
-| Permission-prompt integration | Yes | — | **No** |
+| Activity dots (Working / NeedsInput / Idle) | Yes, via hook events | Partial, via Pi extension | Yes, via hook events (`-c hooks=…`) |
+| Permission-prompt integration | Yes | — | NeedsInput dot only (`PermissionRequest` hook) |
 | Keychain env vars | — | Yes (`piEnvVarNames`) | Yes (`codexEnvVarNames`) |
+
+Codex hooks and MCP are injected per invocation with `-c` overrides (`src/bun/hooks/codex-hook-config.ts`); Tempest never writes to `~/.codex/config.toml` or `~/.codex/hooks.json`. Codex skips hooks whose hash isn't trusted, so before each launch Tempest asks `codex app-server` (`hooks/list`) for the hashes of its own hooks and passes them back as `hooks.state.<key>.trusted_hash` in the same override. If that probe fails (older Codex), the tab launches without hooks and shows no activity dots.
 
 Codex session-id resolution is best-effort: if two Codex tabs launch in the same cwd within the fs-watch debounce window, their assignments can swap. Session lookup prefers tabs that don't yet have a resolved id.
 

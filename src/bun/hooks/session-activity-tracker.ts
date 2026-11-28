@@ -2,7 +2,7 @@ import { ActivityState } from "../../shared/ipc-types";
 import type { HookEvent } from "../../shared/ipc-types";
 
 /**
- * Tracks active Claude Code sessions by PID and their activity state.
+ * Tracks active Claude Code and Codex sessions by PID and their activity state.
  * Provides per-PID and per-CWD aggregate queries.
  */
 export class SessionActivityTracker {
@@ -134,6 +134,8 @@ function activityStateFromEvent(eventType: string): ActivityState {
   switch (eventType) {
     case "user_prompt":
     case "pre_tool_use":
+    // Codex only: a tool finished, so any permission prompt for it is over.
+    case "post_tool_use":
       return ActivityState.Working;
     case "permission_request":
     case "permission_prompt":

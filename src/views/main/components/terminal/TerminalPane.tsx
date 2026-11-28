@@ -167,10 +167,19 @@ export function TerminalPane({
         }
       } else if (tabKindRef.current === PaneTabKind.Codex) {
         try {
+          // Same toggle logic as Claude: only inject the MCP server when at
+          // least one of its tools is enabled.
+          const mcpTools = useStore.getState().config?.mcpTools;
+          const mcpEnabled =
+            mcpTools?.showWebpage !== false
+            || mcpTools?.showMermaidDiagram !== false
+            || mcpTools?.showMarkdown !== false;
           const result = await api.buildCodexCommand({
             workspacePath: cwdRef.current,
             sessionId: sessionIdRef.current,
             resume: resumeRef.current,
+            withHooks: true,
+            withMcp: mcpEnabled,
           });
           command = result.command;
         } catch (e) {

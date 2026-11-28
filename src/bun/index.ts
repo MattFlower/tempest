@@ -687,7 +687,11 @@ const rpc: any = (BrowserView.defineRPC as any)({
       }),
       buildShellCommand: (params: any) => sessionManager.buildShellCommand(params),
       buildPiCommand: (params: any) => sessionManager.buildPiCommand(params),
-      buildCodexCommand: (params: any) => sessionManager.buildCodexCommand(params),
+      buildCodexCommand: (params: any) => sessionManager.buildCodexCommand({
+        ...params,
+        mcpPort: mcpServer.getPort(),
+        mcpToken: mcpServer.getToken(),
+      }),
       buildEditorCommand: async (params: any) => {
         const config = await loadConfig();
         const editor = config.editor ?? "nvim";

@@ -17,6 +17,7 @@ import { BookmarkManager } from "./browser/bookmark-manager";
 import { WorkspaceManager } from "./workspace-manager";
 import { filterSessionStateForKnownWorkspaces, SessionStateManager } from "./session-state-manager";
 import { ScrollbackStore } from "./scrollback-store";
+import { workspacePathForHookCwd } from "./hooks/hook-cwd";
 import { HookEventListener } from "./hooks/hook-event-listener";
 import { HookSettingsBuilder } from "./hooks/hook-settings-builder";
 import { SessionActivityTracker } from "./hooks/session-activity-tracker";
@@ -687,7 +688,11 @@ const rpc: any = (BrowserView.defineRPC as any)({
       }),
       buildShellCommand: (params: any) => sessionManager.buildShellCommand(params),
       buildPiCommand: (params: any) => sessionManager.buildPiCommand(params),
-      buildCodexCommand: (params: any) => sessionManager.buildCodexCommand(params),
+      buildCodexCommand: (params: any) => sessionManager.buildCodexCommand({
+        ...params,
+        mcpPort: mcpServer.getPort(),
+        mcpToken: mcpServer.getToken(),
+      }),
       buildEditorCommand: async (params: any) => {
         const config = await loadConfig();
         const editor = config.editor ?? "nvim";
@@ -1998,6 +2003,13 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
           } catch { /* webview not ready yet */ }
         }
         return;
+      }
+
+      if (event.cwd) {
+        event.cwd = workspacePathForHookCwd(
+          event.cwd,
+          workspaceManager.getAllWorkspaces().map((ws) => ws.path),
+        );
       }
 
       activityTracker.handleEvent(event);

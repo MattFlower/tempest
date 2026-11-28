@@ -128,7 +128,13 @@ export interface BunRequests {
     response: { command: string[] };
   };
   buildCodexCommand: {
-    params: { workspacePath: string; sessionId?: string; resume?: boolean };
+    params: {
+      workspacePath: string;
+      sessionId?: string;
+      resume?: boolean;
+      withHooks?: boolean;
+      withMcp?: boolean;
+    };
     response: { command: string[] };
   };
   buildEditorCommand: {

@@ -2,7 +2,7 @@ import { ActivityState } from "../../shared/ipc-types";
 import type { HookEvent } from "../../shared/ipc-types";
 
 /**
- * Tracks active Claude Code sessions by PID and their activity state.
+ * Tracks active Claude Code and Codex sessions by PID and their activity state.
  * Provides per-PID and per-CWD aggregate queries.
  */
 export class SessionActivityTracker {
@@ -17,6 +17,15 @@ export class SessionActivityTracker {
       this.sessions.delete(event.pid);
       this.sessionCWDs.delete(event.pid);
       this.activatedSessions.delete(event.pid);
+      return;
+    }
+    // Codex only: a tool finished or the model was called again, so any
+    // permission prompt is over. These only ever clear NeedsInput — one that
+    // arrives late (after an interrupt or stop) must not revive an idle tab.
+    if (event.eventType === "post_tool_use" || event.eventType === "model_request") {
+      if (this.sessions.get(event.pid) === ActivityState.NeedsInput) {
+        this.sessions.set(event.pid, ActivityState.Working);
+      }
       return;
     }
     // A user_prompt means real user input — activate the session

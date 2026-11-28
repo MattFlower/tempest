@@ -3,8 +3,22 @@ import { accessSync, constants, existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import type { AppConfig } from "../shared/ipc-types";
+import {
+  buildCodexHooksToml,
+  buildCodexMcpServerToml,
+  codexArgsOverrideHooks,
+  CODEX_MCP_SERVER_NAME,
+  CODEX_MCP_TOKEN_ENV,
+  probeCodexHookTrust,
+  type CodexHookTrustResolver,
+} from "./hooks/codex-hook-config";
 import { HookSettingsBuilder } from "./hooks/hook-settings-builder";
 import type { KeychainClient } from "./keychain";
+
+/** Key the MCP HTTP server uses to route a session's tool calls to its workspace. */
+function mcpWorkspaceKey(workspacePath: string): string {
+  return createHash("sha256").update(workspacePath).digest("hex").slice(0, 16);
+}
 
 /** POSIX single-quote escape so a string is safe to splice into a shell command. */
 function shellQuote(s: string): string {
@@ -15,10 +29,16 @@ export class SessionManager {
   private config: AppConfig;
   private cachedPATH: string;
   private keychain: KeychainClient | null;
+  private codexHookTrustResolver: CodexHookTrustResolver;
 
-  constructor(config: AppConfig, keychain: KeychainClient | null = null) {
+  constructor(
+    config: AppConfig,
+    keychain: KeychainClient | null = null,
+    codexHookTrustResolver: CodexHookTrustResolver = probeCodexHookTrust,
+  ) {
     this.config = config;
     this.keychain = keychain;
+    this.codexHookTrustResolver = codexHookTrustResolver;
     this.cachedPATH = this.captureLoginShellPATH();
   }
 
@@ -74,10 +94,7 @@ export class SessionManager {
     }
 
     if (params.withMcp && params.mcpPort && params.mcpToken) {
-      const workspaceKey = createHash("sha256")
-        .update(params.workspacePath)
-        .digest("hex")
-        .slice(0, 16);
+      const workspaceKey = mcpWorkspaceKey(params.workspacePath);
       const mcpConfigPath = await HookSettingsBuilder.writeMcpConfigFile(
         params.mcpPort,
         params.mcpToken,
@@ -173,10 +190,19 @@ export class SessionManager {
     return { command };
   }
 
+  /**
+   * Hooks and the MCP server are passed as `-c` config overrides, so they
+   * apply to this invocation only and the user's global ~/.codex/config.toml
+   * and ~/.codex/hooks.json are never modified.
+   */
   async buildCodexCommand(params: {
     workspacePath: string;
     sessionId?: string;
     resume?: boolean;
+    withHooks?: boolean;
+    withMcp?: boolean;
+    mcpPort?: number;
+    mcpToken?: string;
   }): Promise<{ command: string[] }> {
     const codexPath = this.resolveBinary("codex", this.config.codexPath);
     const parts: string[] = [codexPath];
@@ -187,16 +213,78 @@ export class SessionManager {
       parts.push("resume", "--last");
     }
 
+    const wantsMcp = !!(params.withMcp && params.mcpPort && params.mcpToken);
+    // A successful hook-trust probe is also the evidence that this Codex is
+    // recent enough for the MCP override; without it, launch plain.
+    const hooksToml =
+      params.withHooks || wantsMcp
+        ? await this.buildTrustedCodexHooksToml(codexPath, params.workspacePath)
+        : undefined;
+
+    if (params.withHooks && hooksToml) {
+      if (codexArgsOverrideHooks(this.config.codexArgs ?? [])) {
+        // The user's `-c hooks…` would change the hashes we just trusted, so
+        // Codex would skip our hooks anyway.
+        console.warn(
+          "[session] codexArgs overrides Codex hooks; launching without Tempest hooks (no activity dots)",
+        );
+      } else {
+        parts.push("-c", `hooks=${hooksToml}`);
+      }
+    }
+
+    const assignments: string[] = [];
+    if (wantsMcp && hooksToml && params.mcpPort && params.mcpToken) {
+      const serverToml = buildCodexMcpServerToml(
+        params.mcpPort,
+        mcpWorkspaceKey(params.workspacePath),
+      );
+      parts.push("-c", `mcp_servers.${CODEX_MCP_SERVER_NAME}=${serverToml}`);
+      // The token travels in the environment rather than in a -c value so it
+      // doesn't sit in codex's argv for the life of the session.
+      assignments.push(`${CODEX_MCP_TOKEN_ENV}=${shellQuote(params.mcpToken)}`);
+    }
+
+    // User args go last so their own -c overrides win over Tempest's.
     parts.push(...(this.config.codexArgs ?? []));
 
     const quoted = parts.map(shellQuote).join(" ");
-    const assignments = await this.buildAgentEnvAssignments(
-      "codex",
-      this.config.codexEnvVarNames ?? [],
+    assignments.push(
+      ...(await this.buildAgentEnvAssignments("codex", this.config.codexEnvVarNames ?? [])),
     );
     const prefix = assignments.length > 0 ? `${assignments.join(" ")} ` : "";
     const command = ["/bin/zsh", "-lic", `${prefix}exec ${quoted}`];
     return { command };
+  }
+
+  /**
+   * Codex only runs hooks whose hash is recorded as trusted. Ask Codex for
+   * the hashes of Tempest's hooks and include them in the same override.
+   * Returns undefined (launch without hooks, so no activity dots) when the
+   * installed Codex can't report them.
+   */
+  private async buildTrustedCodexHooksToml(
+    codexPath: string,
+    workspacePath: string,
+  ): Promise<string | undefined> {
+    const hookCommand = HookSettingsBuilder.hookBinaryPath;
+    const socketArg = shellQuote(HookSettingsBuilder.socketPath);
+    try {
+      const trust = await this.codexHookTrustResolver({
+        codexPath,
+        hooksToml: buildCodexHooksToml(hookCommand, socketArg),
+        cwd: workspacePath,
+        path: this.cachedPATH,
+      });
+      if (!trust) {
+        console.warn("[session] Codex did not report hook trust hashes; launching without hooks");
+        return undefined;
+      }
+      return buildCodexHooksToml(hookCommand, socketArg, trust);
+    } catch (err) {
+      console.warn("[session] Codex hook trust lookup failed; launching without hooks:", err);
+      return undefined;
+    }
   }
 
   async buildCodexBatchCommand(params: {

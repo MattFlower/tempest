@@ -657,7 +657,13 @@ export const api = {
     rpcRequest.buildShellCommand(params),
   buildPiCommand: (params: { workspacePath: string; sessionPath?: string; resume?: boolean }) =>
     rpcRequest.buildPiCommand(params),
-  buildCodexCommand: (params: { workspacePath: string; sessionId?: string; resume?: boolean }) =>
+  buildCodexCommand: (params: {
+    workspacePath: string;
+    sessionId?: string;
+    resume?: boolean;
+    withHooks?: boolean;
+    withMcp?: boolean;
+  }) =>
     rpcRequest.buildCodexCommand(params),
   buildEditorCommand: (filePath: string, lineNumber?: number) =>
     rpcRequest.buildEditorCommand({ filePath, lineNumber }),

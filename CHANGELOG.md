@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `bun run typecheck`. The project now type-checks cleanly.
+- Codex tabs now show activity dots (Working / NeedsInput / Idle), driven by Codex's hook events through the same hook script and socket Claude uses. A pending Codex approval prompt shows as NeedsInput.
+- Codex tabs now get Tempest's `show_webpage`, `show_mermaid_diagram` and `show_markdown` MCP tools, honouring the same per-tool toggles as Claude.
+- Both are passed to Codex per launch as `-c` config overrides, so `~/.codex/config.toml` and `~/.codex/hooks.json` are never modified. Requires a Codex CLI with the hooks feature (verified on 0.166); on older versions the tab launches as before, without dots.
 
 ### Fixed
 

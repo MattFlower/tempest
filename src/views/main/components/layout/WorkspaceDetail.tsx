@@ -99,7 +99,7 @@ export function WorkspaceDetail({ workspacePath, isVisible }: WorkspaceDetailPro
           className={`absolute inset-0 ${
             viewMode === ViewMode.Terminal
               ? "opacity-100"
-              : "opacity-0 pointer-events-none"
+              : "-z-10 opacity-0 pointer-events-none"
           }`}
         >
           <PaneTreeView
@@ -114,7 +114,7 @@ export function WorkspaceDetail({ workspacePath, isVisible }: WorkspaceDetailPro
           className={`absolute inset-0 ${
             viewMode === ViewMode.Dashboard
               ? "opacity-100"
-              : "opacity-0 pointer-events-none"
+              : "-z-10 opacity-0 pointer-events-none"
           }`}
         >
           <PRDashboard />
@@ -129,7 +129,7 @@ export function WorkspaceDetail({ workspacePath, isVisible }: WorkspaceDetailPro
           className={`absolute inset-0 ${
             viewMode === ViewMode.VCS
               ? "opacity-100"
-              : "opacity-0 pointer-events-none"
+              : "-z-10 opacity-0 pointer-events-none"
           }`}
         >
           {hasEnteredVCS && <VCSView />}

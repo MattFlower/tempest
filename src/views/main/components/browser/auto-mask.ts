@@ -275,7 +275,23 @@ function computeMasks(webview: HTMLElement, view: Rect) {
 
     const overlapping = collected.filter((e) => rectsOverlap(e.rect, view));
     if (coversWebview) {
-      wantsPassthrough = true;
+      if (!wantsPassthrough) {
+        const cs = getComputedStyle(el);
+        // A covering element needs passthrough when it can receive clicks
+        // itself (e.g., a modal backdrop for click-outside dismissal) or when
+        // an interactive child needs host clicks (any interactive child under
+        // a `fixed` host so outside-click dismissal works across panes, or an
+        // overlapping interactive child under an `absolute` wrapper). An idle
+        // or purely decorative pointer-events:none wrapper leaves the browser
+        // clickable.
+        const relevantChildren = cs.position === "fixed" ? collected : overlapping;
+        if (
+          cs.pointerEvents !== "none" ||
+          relevantChildren.some((e) => getComputedStyle(e.el).pointerEvents !== "none")
+        ) {
+          wantsPassthrough = true;
+        }
+      }
     } else if (!wantsPassthrough && collected.length > 0) {
       // Interactive popover (dropdown, menu): its outside-click handler
       // listens on the host document, so a click on the browser has to

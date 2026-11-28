@@ -13,6 +13,7 @@ declare module "react" {
         /** Comma-separated CSS selectors that punch holes in the native layer. */
         masks?: string;
         "navigation-rules"?: string;
+        "data-browser-tab-id"?: string;
       };
     }
   }

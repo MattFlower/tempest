@@ -230,7 +230,12 @@ async function upsertPreviewPane(params: {
     store.setFocusedPaneId(foundPaneId);
 
     try {
-      const el = document.getElementById(`browser-${foundTabId}`) as any;
+      // Electrobun's <electrobun-webview> overwrites `element.id` with
+      // `electrobun-webview-<nativeId>` after init, so look up by the
+      // stable `data-browser-tab-id` attribute instead of `id`.
+      const el = document.querySelector(
+        `electrobun-webview[data-browser-tab-id="${CSS.escape(foundTabId)}"]`,
+      ) as any;
       el?.loadURL?.(reloadURL);
     } catch { /* webview not mounted yet */ }
 

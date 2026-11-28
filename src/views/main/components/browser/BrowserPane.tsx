@@ -11,10 +11,13 @@ import { useStore } from "../../state/store";
 import { ViewMode } from "../../../../shared/ipc-types";
 import { BrowserToolbar, FindBar } from "./BrowserToolbar";
 import { api } from "../../state/rpc-client";
-import { attachAutoMask, maskSelectorFor, syncAutoMask } from "./auto-mask";
+import { attachAutoMask, maskSelectorFor } from "./auto-mask";
+import { observeWebviewInit, syncWebviewVisibilityWhenReady } from "./webview-visibility";
 
 // Electrobun webview element type (system webview custom element)
 interface ElectrobunWebview extends HTMLElement {
+  webviewId?: number | null;
+  passthroughEnabled?: boolean;
   loadURL(url: string): void;
   loadHTML(html: string): void;
   goBack(): void;
@@ -117,9 +120,12 @@ export interface BrowserPaneProps {
 
 export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: BrowserPaneProps) {
   const webviewRef = useRef<ElectrobunWebview | null>(null);
+  const setWebviewRef = useCallback((node: HTMLElement | null) => {
+    webviewRef.current = node as ElectrobunWebview | null;
+  }, []);
   const webviewId = `browser-${tab.id}`;
-  // Ref tracks latest visibility for use in async callbacks (avoids stale closures).
-  const isTrulyVisibleRef = useRef(false);
+  // Ref tracks latest desired visibility for async init callbacks (avoids stale closures).
+  const shouldShowRef = useRef(false);
 
   // True visibility: combines hiding layers (tab selection, pane
   // maximization, workspace selection, view mode) so we can tell the native
@@ -143,8 +149,6 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
     }
     return false;
   });
-
-  isTrulyVisibleRef.current = isTrulyVisible;
 
   // Defer mounting the <electrobun-webview> element until it has been truly
   // visible at least once. Electrobun's native WKWebView overlay is created in
@@ -173,6 +177,8 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
   // Hide native webview when a toolbar popover is open (the native WKWebView
   // overlay sits on top of all DOM content, so popovers are invisible otherwise).
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const shouldShow = isTrulyVisible && !popoverOpen;
+  shouldShowRef.current = shouldShow;
 
   // Stable refs for find callbacks so the host-message handler (registered
   // once on mount) always calls the latest version without stale closures.
@@ -190,11 +196,11 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
   // Attach webview event listeners once the element is in the DOM.
   useEffect(() => {
     if (!mounted) return;
-    const el = document.getElementById(webviewId) as ElectrobunWebview | null;
+    const el = webviewRef.current;
     if (!el) return;
-    webviewRef.current = el;
     let cancelled = false;
     const detachAutoMask = attachAutoMask(el, webviewId);
+    const stopInitObserver = observeWebviewInit(el, () => shouldShowRef.current);
 
     const updateNavState = () => {
       // Both are async RPC round-trips to the native side. The calls can
@@ -307,33 +313,9 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
 
     updateNavState();
 
-    // Guard against the race between React effects and Electrobun's async
-    // overlay creation. toggleHidden() is a no-op when called before
-    // initWebview sets webviewId (connectedCallback → rAF → initWebview).
-    // A double-rAF ensures we re-apply visibility AFTER the overlay exists.
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        if (cancelled) return;
-        const visible = isTrulyVisibleRef.current;
-        try {
-          if (visible) {
-            // Correct the masks before unhiding so a stale mask never
-            // paints (see the show/hide effect below).
-            el.style.display = "";
-            el.togglePassthrough(false);
-            syncAutoMask(el);
-            el.toggleHidden(false);
-          } else {
-            el.toggleHidden(true);
-            el.togglePassthrough(true);
-            el.style.display = "none";
-          }
-        } catch {}
-      });
-    });
-
     return () => {
       cancelled = true;
+      stopInitObserver();
       detachAutoMask();
     };
   }, [webviewId, mounted]);
@@ -361,29 +343,18 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
   //   2. togglePassthrough — prevents click interception even if overlay re-shows
   //   3. display:none — makes getBoundingClientRect() return 0×0, causing the
   //      sync loop to skip resize messages (overlaySync.ts:87-89)
+  //
+  // Electrobun creates the native WKWebView asynchronously (`connectedCallback →
+  // rAF → await request("webviewTagInit")`). While `el.webviewId` is still null,
+  // `toggleHidden` and `togglePassthrough` are silent no-ops. If visibility
+  // changes before init finishes, keep retrying until `webviewId` is assigned so
+  // a hidden browser tab can never finish initializing unhidden on top of other tabs.
   useEffect(() => {
+    if (!mounted) return;
     const el = webviewRef.current;
     if (!el) return;
-    try {
-      const shouldShow = isTrulyVisible && !popoverOpen;
-      if (shouldShow) {
-        // Restore layout first so the rect is non-zero, then let auto-mask
-        // push the current masks (it may also re-enable passthrough if an
-        // overlay is still open) before the native view is unhidden, so it
-        // never paints a frame with the mask from before it was hidden.
-        el.style.display = "";
-        el.togglePassthrough(false);
-        syncAutoMask(el);
-        el.toggleHidden(false);
-      } else {
-        el.toggleHidden(true);
-        el.togglePassthrough(true);
-        el.style.display = "none";
-      }
-    } catch {
-      // Methods may not be available during initialization
-    }
-  }, [isTrulyVisible, popoverOpen]);
+    return syncWebviewVisibilityWhenReady(el, () => shouldShowRef.current);
+  }, [mounted, shouldShow]);
 
   // Navigation actions — wrapped in try-catch for resilience against
   // webview methods being unavailable during initialization or teardown.
@@ -523,7 +494,9 @@ export function BrowserPane({ paneId, tab, repoPath, isFocused, isVisible }: Bro
 
       {mounted && (
         <electrobun-webview
+          ref={setWebviewRef}
           id={webviewId}
+          data-browser-tab-id={tab.id}
           src={tab.browserURL || "about:blank"}
           // Transparent so mask holes reveal the host page rather than
           // the element's default white background.

@@ -971,7 +971,7 @@ export function FileTreeView() {
 
       {actionToast && (
         <div
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 px-4 py-2 rounded-lg text-xs font-medium shadow-lg z-[210]"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 px-4 py-2 rounded-lg text-xs font-medium shadow-lg z-[210] pointer-events-none"
           style={{
             backgroundColor:
               actionToast.type === "success" ? "var(--ctp-green)" : "var(--ctp-red)",
@@ -1031,7 +1031,7 @@ export function FileTreeView() {
 
       {revertToast && (
         <div
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 px-4 py-2 rounded-lg text-xs font-medium shadow-lg z-[210]"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 px-4 py-2 rounded-lg text-xs font-medium shadow-lg z-[210] pointer-events-none"
           style={{
             backgroundColor:
               revertToast.type === "success" ? "var(--ctp-green)" : "var(--ctp-red)",

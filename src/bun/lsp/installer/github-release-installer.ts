@@ -24,7 +24,14 @@ import type { InstallerResult, InstallProgress } from "./npm-installer";
 
 export class GithubReleaseInstaller {
   private inflight = new Map<string, Promise<void>>();
-  private manifest = new ManifestStore();
+  private readonly installDir: string;
+  private readonly manifest: ManifestStore;
+
+  /** Both options exist for tests; production code uses the defaults. */
+  constructor(opts?: { installDir?: string; manifest?: ManifestStore }) {
+    this.installDir = opts?.installDir ?? LSP_INSTALL_DIR;
+    this.manifest = opts?.manifest ?? new ManifestStore();
+  }
 
   /**
    * Resolve a github-release recipe to its installed binary path. Downloads
@@ -48,7 +55,7 @@ export class GithubReleaseInstaller {
       throw new Error(`${recipe.name} has no release asset for ${platform}`);
     }
 
-    const installRoot = recipeInstallRoot(recipe.name);
+    const installRoot = join(this.installDir, "bin", recipe.name);
     const binaryPath = join(installRoot, gh.binary);
 
     // Fast path: manifest version matches AND the binary is on disk.
@@ -63,11 +70,34 @@ export class GithubReleaseInstaller {
     const inflightKey = `${recipe.name}@${gh.tag}`;
     let inflight = this.inflight.get(inflightKey);
     if (!inflight) {
-      inflight = this.runInstall(gh, recipe.name, assetName, installRoot, onProgress);
+      inflight = this.installAndSwap(gh, recipe.name, assetName, installRoot, onProgress);
       this.inflight.set(inflightKey, inflight);
-      void inflight.finally(() => this.inflight.delete(inflightKey));
+      // `.catch` keeps this bookkeeping chain from surfacing as an
+      // unhandled rejection; the real error reaches callers via `await`.
+      void inflight.finally(() => this.inflight.delete(inflightKey)).catch(() => {});
     }
-    await inflight;
+    try {
+      await inflight;
+    } catch (err) {
+      // The install never touches `installRoot` until it has fully
+      // succeeded, so whatever an earlier version left there is intact.
+      // If that includes a binary at this recipe's path, keep the user
+      // working on the old version rather than leaving them with no
+      // server (e.g. first launch after an update while offline). The
+      // manifest is deliberately left alone so the next spawn retries.
+      // Recipes whose binary path embeds the version (clangd) can't fall
+      // back this way and surface the error.
+      const previous = manifest.servers[recipe.name];
+      if (previous && previous !== gh.tag && (await fileExists(binaryPath))) {
+        const reason = err instanceof Error ? err.message : String(err);
+        onProgress?.(
+          `Couldn't install ${recipe.name}@${gh.tag} (${reason}); ` +
+            `using installed ${previous} for now.`,
+        );
+        return { binaryPath };
+      }
+      throw err;
+    }
 
     if (!(await fileExists(binaryPath))) {
       throw new Error(
@@ -86,6 +116,40 @@ export class GithubReleaseInstaller {
     return { binaryPath };
   }
 
+  /**
+   * Download + extract into a staging dir next to the install root, and
+   * only replace the install root once the new binary is actually there.
+   * A failed download or extraction therefore leaves the previously
+   * installed version untouched instead of deleting it up front.
+   */
+  private async installAndSwap(
+    gh: GithubSpec,
+    recipeName: string,
+    assetName: string,
+    installRoot: string,
+    onProgress: InstallProgress | undefined,
+  ): Promise<void> {
+    const stagingRoot = `${installRoot}.staging`;
+    try {
+      await this.runInstall(gh, recipeName, assetName, stagingRoot, onProgress);
+      if (!(await fileExists(join(stagingRoot, gh.binary)))) {
+        throw new Error(
+          `Install completed but binary not found at ${join(installRoot, gh.binary)}. ` +
+            "Check that the recipe's 'binary' path matches the archive layout.",
+        );
+      }
+      // Swap. Removing the old root first means old version's files don't
+      // linger alongside new ones (especially relevant for archives that
+      // create version-named subdirs like `clangd_23.1.0/`).
+      await rm(installRoot, { recursive: true, force: true });
+      await rename(stagingRoot, installRoot);
+    } catch (err) {
+      await rm(stagingRoot, { recursive: true, force: true });
+      throw err;
+    }
+  }
+
+  /** Fetch the asset into `installRoot` (a staging dir) and extract it there. */
   private async runInstall(
     gh: GithubSpec,
     recipeName: string,
@@ -95,9 +159,8 @@ export class GithubReleaseInstaller {
   ): Promise<void> {
     onProgress?.(`Downloading ${recipeName}@${gh.tag}…`);
 
-    // Wipe + recreate the install root so old version's files don't
-    // linger alongside new ones (especially relevant for tarballs that
-    // create version-named subdirs like `clangd_23.1.0/`).
+    // Start from an empty dir — a crashed earlier attempt may have left
+    // a partial staging dir behind.
     await rm(installRoot, { recursive: true, force: true });
     await mkdir(installRoot, { recursive: true });
 
@@ -147,10 +210,6 @@ export class GithubReleaseInstaller {
         break;
     }
   }
-}
-
-function recipeInstallRoot(recipeName: string): string {
-  return join(LSP_INSTALL_DIR, "bin", recipeName);
 }
 
 async function fileExists(path: string): Promise<boolean> {

@@ -313,6 +313,11 @@ const RECIPES: ServerRecipe[] = [
   // --- Go (gopls via `go install`) ---
   // GOBIN steers Go's output into Tempest's managed bin dir so the
   // resulting `gopls` binary doesn't pollute the user's $GOPATH/bin.
+  // gopls v0.24.0's go.mod requires Go 1.27. An older Go (1.21+) fetches
+  // that toolchain on its own during `go install`, unless the user set
+  // GOTOOLCHAIN=local or is offline — then the install fails with Go's
+  // "requires go >= 1.27.0" error, which the popover surfaces. We don't
+  // force GOTOOLCHAIN=auto: `local` is a deliberate user choice.
   {
     name: "gopls",
     languageIds: ["go"],
@@ -320,7 +325,7 @@ const RECIPES: ServerRecipe[] = [
       kind: "toolchain",
       version: "v0.24.0",
       toolchain: "go",
-      toolchainHint: "Install Go from https://go.dev/dl/",
+      toolchainHint: "Install Go 1.27 or newer from https://go.dev/dl/",
       args: ["install", "golang.org/x/tools/gopls@v0.24.0"],
       envOverrides: { GOBIN: "$LSP_INSTALL_DIR/bin" },
       binaryRelative: "bin/gopls",

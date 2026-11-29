@@ -769,4 +769,21 @@ describe("AttentionManager", () => {
     expect(h.manager.getSnapshot().byTerminalId["kept"]?.state).toBe("done_unseen");
     expect(h.manager.getSnapshot().badgeCount).toBe(1);
   });
+
+  it("closes a replayed permission prompt that was answered before the quit", () => {
+    const h = createHarness();
+    h.pidToTerminal.set(221, "kept");
+    h.manager.updateVisibility({ windowFocused: true, visibleTerminalIds: ["other-term"] });
+
+    h.emitHook(221, "user_prompt", { alreadySeen: true });
+    h.emitHook(221, "permission_request", { alreadySeen: true });
+    expect(h.manager.getSnapshot().byTerminalId["kept"]?.state).toBe("needs_input");
+
+    // The journal also holds the app's note that the user answered it.
+    expect(h.manager.clearNeedsInput("kept")).toBeTrue();
+    expect(h.manager.getSnapshot().byTerminalId["kept"]?.state).toBe("working");
+    expect(h.manager.clearNeedsInput("kept")).toBeFalse();
+    h.advance(10_000);
+    expect(h.postedNotifications).toHaveLength(0);
+  });
 });

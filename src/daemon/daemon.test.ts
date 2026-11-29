@@ -309,6 +309,106 @@ describe("tempest-ptyd", () => {
     expect(isPidAlive(spawned.pid!)).toBeTrue();
   });
 
+  test("replayed hook events are news once, flag lost history, and include the app's own notes", async () => {
+    // One JSON object per connection, as tempest-hook.ts sends it.
+    const sendRaw = async (socketPath: string, body: object) => {
+      let rest = Buffer.from(JSON.stringify(body));
+      // Large payloads do not fit in one write.
+      const flush = (socket: { write(data: Buffer): number; end(): void }) => {
+        rest = rest.subarray(socket.write(rest));
+        if (rest.length === 0) socket.end();
+      };
+      await new Promise<void>((done, fail) => {
+        Bun.connect({
+          unix: socketPath,
+          socket: {
+            open(socket) {
+              flush(socket);
+            },
+            drain(socket) {
+              flush(socket);
+            },
+            close: () => done(),
+            error: (_socket, err) => fail(err),
+            data() {},
+          },
+        }).catch(fail);
+      });
+    };
+    type Seen = { type: string; replayed: boolean; attended: boolean; historyLost: boolean };
+    const record = (b: DaemonBackend): Seen[] => {
+      const seen: Seen[] = [];
+      b.onHook((payload, replayed, attended, historyLost) =>
+        seen.push({ type: JSON.parse(payload).event_type, replayed, attended, historyLost }),
+      );
+      return seen;
+    };
+
+    const first = backend({ onDisconnect: "keep" });
+    await first.ensureConnected(true);
+    await first.spawn({ id: "agent", command: ["/bin/cat"], cwd: root, env: ENV, cols: 80, rows: 24 });
+    const socketPath = first.hookSocketPath;
+    first.close();
+    await Bun.sleep(50);
+
+    // A long turn while no app is attached: more events than are kept per process.
+    await sendRaw(socketPath, { event_type: "user_prompt", pid: 4242 });
+    for (let i = 0; i < 205; i++) await sendRaw(socketPath, { event_type: "pre_tool_use", pid: 4242 });
+    await sendRaw(socketPath, { event_type: "stop", pid: 4242 });
+    await sendRaw(socketPath, { event_type: "stop", pid: 4343 });
+
+    const second = backend({ onDisconnect: "keep", scriptPath: null });
+    const seenSecond = record(second);
+    await second.ensureConnected(false);
+    expect(seenSecond).toHaveLength(201);
+    // The user_prompt is gone, and the app is told so.
+    expect(seenSecond.some((e) => e.type === "user_prompt")).toBeFalse();
+    expect(seenSecond[0]).toEqual({ type: "pre_tool_use", replayed: true, attended: false, historyLost: true });
+    expect(seenSecond.at(-1)).toEqual({ type: "stop", replayed: true, attended: false, historyLost: false });
+
+    // Something only the app saw goes into the same journal, in order.
+    second.noteHook(JSON.stringify({ event_type: "tempest_input_response", pid: 4343 }));
+    await waitFor(() => seenSecond.length === 202, "note echoed live");
+    expect(seenSecond.at(-1)).toMatchObject({ type: "tempest_input_response", replayed: false });
+    second.close();
+    await Bun.sleep(50);
+
+    // That app went away without saying it had applied the replay (a crash
+    // during startup), so the events are still news.
+    const crashed = backend({ onDisconnect: "keep", scriptPath: null });
+    const seenCrashed = record(crashed);
+    await crashed.ensureConnected(false);
+    expect(seenCrashed).toHaveLength(202);
+    expect(seenCrashed[0]).toMatchObject({ replayed: true, attended: false });
+    expect(seenCrashed.at(-2)).toMatchObject({ type: "stop", attended: false });
+    crashed.confirmHooksSeen();
+    await Bun.sleep(50);
+    crashed.close();
+    await Bun.sleep(50);
+
+    // The next app gets the same events as history, not as news again.
+    const third = backend({ onDisconnect: "keep", scriptPath: null });
+    const seenThird = record(third);
+    await third.ensureConnected(false);
+    expect(seenThird).toHaveLength(202);
+    expect(seenThird.every((e) => e.replayed && e.attended)).toBeTrue();
+    expect(seenThird.slice(-2).map((e) => e.type)).toEqual(["stop", "tempest_input_response"]);
+    third.close();
+    await Bun.sleep(50);
+
+    // Another process fills the journal and pushes out everything pid 5151
+    // had. Its next event must still say that earlier ones are missing.
+    await sendRaw(socketPath, { event_type: "user_prompt", pid: 5151 });
+    const filler = "x".repeat(250 * 1024);
+    for (let i = 0; i < 70; i++) await sendRaw(socketPath, { event_type: "pre_tool_use", pid: 6161, filler });
+    await sendRaw(socketPath, { event_type: "pre_tool_use", pid: 5151 });
+    const fourth = backend({ onDisconnect: "keep", scriptPath: null });
+    const seenFourth = record(fourth);
+    await fourth.ensureConnected(false);
+    expect(seenFourth.some((e) => e.type === "user_prompt")).toBeFalse();
+    expect(seenFourth.at(-1)).toEqual({ type: "pre_tool_use", replayed: true, attended: false, historyLost: true });
+  }, 30_000);
+
   test("a hook fails fast when the daemon is gone", async () => {
     const b = backend();
     await b.ensureConnected(true);

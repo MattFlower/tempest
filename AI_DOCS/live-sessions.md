@@ -172,7 +172,12 @@ replay.
 
 The journal covers the daemon's whole life, so a replay is mostly history
 an earlier run of the app already showed. Each journaled event carries
-`attended`: whether an app was receiving hook events when it happened.
+`attended`: whether an app was receiving hook events when it happened, or
+an app has since confirmed applying it (so each event is news once). The
+app confirms with `hooksSeen` only after the replay has gone through the
+hook handler (`ptyManager.confirmHooksSeen()` in `index.ts`), not when the
+daemon sends it, so an app that dies during startup does not use up the
+news. Replays after a reconnect are confirmed as they arrive.
 `AttentionManager` applies attended history with `alreadySeen`, which
 moves its state machine but raises nothing: a finished turn ends idle and a
 permission prompt is not announced again. Unattended events are news, so a
@@ -180,7 +185,25 @@ turn that finished while Tempest was closed becomes "done, unseen". The
 saved `unseenDone` markers are applied after the replay
 (`restoreUnseenTerminals` waits for it). Replayed events all carry the
 launch time, so the short-turn filter keeps them from posting banners.
-Anything new that consumes hook events must make the same distinction. The app's own socket (`appSocketPath`) still serves in-process
+Anything new that consumes hook events must make the same distinction.
+
+Two things the journal alone cannot say are added to it:
+
+- `historyLost` marks events of a process whose oldest events were evicted.
+  The `user_prompt` that "activates" a session goes with them, so the app
+  calls `assumeActivated` for such a process; otherwise a long turn would
+  replay as idle. The flag outlives the process's last journaled event
+  (another busy agent can push all of them out), and is dropped when the
+  terminal exits.
+- `hookNote` lets the app append an event of its own. It is used for
+  `tempest_input_response`: the user answered a permission prompt, which
+  Claude reports through no hook. Replayed, it closes the prompt that the
+  preceding `permission_request` reopened. Add a note whenever the app
+  changes hook-derived state from something that is not a hook. A note is
+  sent only while connected; one lost to a dropped connection leaves the
+  prompt showing until the agent's next hook.
+
+The app's own socket (`appSocketPath`) still serves in-process
 terminals. `tempest-hook.ts` exits immediately if its socket is missing.
 
 The daemon is started at app launch (not on first terminal) so that the
@@ -220,6 +243,10 @@ completion, and the quit is issued again (`quitTempest` / `finishQuit` in
   and "Quit and Stop All Sessions" (⌥⌘Q) regardless.
 - Stopping asks first if an agent is working or a terminal has a command
   running (`countBusySessions`).
+- In-process terminals (no daemon) cannot be kept. If any is busy, every
+  quit asks first, whatever the setting, unless the window is already
+  closed. When hosted and in-process sessions are both busy, the stop
+  dialog says which ones "Keep Running" cannot keep.
 - Keeping posts a notification with the count.
 - Stop uses the daemon's `shutdown {killAll}`: hang up, wait 3 s, then
   SIGKILL each terminal's process group. The layout is flushed to disk

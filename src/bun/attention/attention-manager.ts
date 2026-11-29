@@ -556,10 +556,18 @@ export class AttentionManager {
    * run. Downgrading to `working` on an interactive response keystroke keeps
    * the dot, Dock badge, and Attention list accurate immediately.
    */
-  handleTerminalInput(terminalId: string, data: string): void {
+  handleTerminalInput(terminalId: string, data: string): boolean {
+    if (!isNeedsInputResponseInput(data)) return false;
+    return this.clearNeedsInput(terminalId);
+  }
+
+  /**
+   * The prompt this terminal was waiting on has been answered. Returns true
+   * if that changed anything.
+   */
+  clearNeedsInput(terminalId: string): boolean {
     const rec = this.records.get(terminalId);
-    if (!rec || rec.state !== "needs_input") return;
-    if (!isNeedsInputResponseInput(data)) return;
+    if (!rec || rec.state !== "needs_input") return false;
 
     const timestamp = this.now();
     this.cancelPendingTimer(terminalId);
@@ -569,6 +577,7 @@ export class AttentionManager {
     rec.turnStartedAt = rec.turnStartedAt ?? timestamp;
     rec.notifiedState = undefined;
     this.emitChange();
+    return true;
   }
 
   /** Clean up state when a terminal process exits or its tab is closed. */

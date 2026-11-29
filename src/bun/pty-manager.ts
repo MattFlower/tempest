@@ -18,7 +18,12 @@ import { PtyHost } from "./pty-host";
 // sequence, recent output and exit code locally.
 
 type OutputCallback = (id: string, data: string, seq: number) => void;
-type HookCallback = (payload: string, replayed: boolean, attended: boolean) => void;
+type HookCallback = (
+  payload: string,
+  replayed: boolean,
+  attended: boolean,
+  historyLost: boolean,
+) => void;
 type ExitCallback = (id: string, exitCode: number) => void;
 
 function prependPathDir(currentPath: string | undefined, dir: string): string {
@@ -67,8 +72,8 @@ export class PtyManager {
       }
     });
     if (backend instanceof DaemonBackend) {
-      backend.onHook((payload, replayed, attended) => {
-        for (const cb of this.hookCallbacks) cb(payload, replayed, attended);
+      backend.onHook((payload, replayed, attended, historyLost) => {
+        for (const cb of this.hookCallbacks) cb(payload, replayed, attended, historyLost);
       });
     }
   }
@@ -96,6 +101,29 @@ export class PtyManager {
    */
   setTerminalMeta(id: string, meta: unknown): void {
     this.allDaemons().find((d) => d.owns(id))?.setMeta(id, meta);
+  }
+
+  /**
+   * Record an app-side event in the hook journal of the daemon hosting this
+   * terminal, so a later launch replays it in order with the agent's hooks.
+   * A no-op for in-process terminals, which do not outlive the app.
+   */
+  noteHookEvent(id: string, payload: object): void {
+    this.allDaemons()
+      .find((d) => d.owns(id) && !d.isIncompatible)
+      ?.noteHook(JSON.stringify(payload));
+  }
+
+  /** The app has applied the replayed hook history (see `DaemonBackend.confirmHooksSeen`). */
+  confirmHooksSeen(): void {
+    for (const daemon of this.allDaemons()) {
+      if (!daemon.isIncompatible) daemon.confirmHooksSeen();
+    }
+  }
+
+  /** Terminals running in this process, which stop when the app does. */
+  localTerminals(): Array<{ id: string; pid: number }> {
+    return this.local.list().map(({ id, pid }) => ({ id, pid }));
   }
 
   /** Every terminal a daemon is currently hosting for this app. */

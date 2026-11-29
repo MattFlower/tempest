@@ -153,12 +153,24 @@ try {
 // Hook events can arrive (as a replay of what happened while Tempest was
 // closed) before the workspace list they are matched against has loaded.
 // They are held here until the hook handler is installed.
-let hookSink: ((payload: string, replayed: boolean, attended: boolean) => void) | null = null;
-const heldHookPayloads: Array<{ payload: string; replayed: boolean; attended: boolean }> = [];
-ptyManager.onHook((payload, replayed, attended) => {
-  if (hookSink) hookSink(payload, replayed, attended);
-  else heldHookPayloads.push({ payload, replayed, attended });
+type DaemonHookSink = (
+  payload: string,
+  replayed: boolean,
+  attended: boolean,
+  historyLost: boolean,
+) => void;
+let hookSink: DaemonHookSink | null = null;
+const heldHookPayloads: Array<Parameters<DaemonHookSink>> = [];
+ptyManager.onHook((...args) => {
+  if (hookSink) hookSink(...args);
+  else heldHookPayloads.push(args);
 });
+/**
+ * Journal entry the app itself adds (not an agent hook): the user answered
+ * the prompt a terminal was waiting on. Claude fires no hook for that, so
+ * without it a relaunch would replay the permission request as still open.
+ */
+const INPUT_RESPONSE_EVENT = "tempest_input_response";
 /**
  * True while applying a replayed hook event that an earlier run of the app
  * was connected for. Such events rebuild state but are not news: they must
@@ -2259,7 +2271,12 @@ const rpc: any = (BrowserView.defineRPC as any)({
       // --- Terminal I/O (Stream A) ---
       writeToTerminal: (msg: any) => {
         if (typeof msg?.id === "string" && typeof msg?.data === "string") {
-          attentionManager.handleTerminalInput(msg.id, msg.data);
+          if (attentionManager.handleTerminalInput(msg.id, msg.data)) {
+            const pid = ptyManager.getPid(msg.id);
+            if (pid !== undefined) {
+              ptyManager.noteHookEvent(msg.id, { event_type: INPUT_RESPONSE_EVENT, pid });
+            }
+          }
           controlService.handleHumanTerminalInput(msg.id, msg.data);
         } else {
           ptyManager.write(msg.id, msg.data);
@@ -2726,7 +2743,25 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
   // forwarded as fresh activity. The journal covers the daemon's whole life,
   // so `attended` separates what an earlier run of the app already showed
   // from what happened while Tempest was closed.
-  const handleHookEvent = (event: HookEvent, replayed: boolean, attended = true): void => {
+  const handleHookEvent = (
+    event: HookEvent,
+    replayed: boolean,
+    attended = true,
+    historyLost = false,
+  ): void => {
+      // The app's own note that a prompt was answered. Live, it is an echo
+      // of something already applied; replayed, it closes the prompt again.
+      if (event.eventType === INPUT_RESPONSE_EVENT) {
+        if (replayed) {
+          const terminalId = ptyManager.findTerminalByPid(event.pid);
+          if (terminalId) attentionManager.clearNeedsInput(terminalId);
+        }
+        return;
+      }
+      // A journal that has dropped this agent's early events has dropped its
+      // user_prompt with them; that much activity means it was in real use.
+      if (replayed && historyLost) activityTracker.assumeActivated(event.pid);
+
       // Pi session discovery: the Tempest-owned Pi extension fires this
       // event on session_start with transcriptPath = the .jsonl session
       // file. We resolve the terminalId from Pi's PID and route the path
@@ -2808,14 +2843,17 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
   for (const { id, meta } of ptyManager.adoptedTerminalMeta()) {
     controlService.restoreTerminalRecord(id, meta as PersistedTerminalRecord);
   }
-  hookSink = (payload, replayed, attended) => {
+  hookSink = (payload, replayed, attended, historyLost) => {
     try {
-      handleHookEvent(normalizeHookPayload(JSON.parse(payload)), replayed, attended);
+      handleHookEvent(normalizeHookPayload(JSON.parse(payload)), replayed, attended, historyLost);
     } catch {
       // Ignore malformed messages
     }
   };
-  for (const held of heldHookPayloads.splice(0)) hookSink(held.payload, held.replayed, held.attended);
+  for (const held of heldHookPayloads.splice(0)) hookSink(...held);
+  // Only now is the replay history for the next launch: an app that died
+  // before this point has shown none of it.
+  ptyManager.confirmHooksSeen();
   markHooksCaughtUp();
 
   // Start MCP HTTP server for preview + agent-control tools
@@ -3020,12 +3058,18 @@ win.on("close", () => {
   mainWindowClosed = true;
 });
 
+interface BusyCount {
+  total: number;
+  agents: number;
+  commands: number;
+}
+
 /**
- * Sessions that are in the middle of something: an agent that is working or
- * waiting on a permission prompt, or a terminal with a command running in it.
+ * Of these terminals, how many are in the middle of something: an agent that
+ * is working or waiting on a permission prompt, or a terminal with a command
+ * running in it.
  */
-async function countBusySessions(): Promise<{ total: number; agents: number; commands: number }> {
-  const terminals = ptyManager.daemonTerminals();
+async function countBusySessions(terminals: Array<{ pid: number }>): Promise<BusyCount> {
   let agents = 0;
   let commands = 0;
   await Promise.all(
@@ -3056,32 +3100,48 @@ function plural(n: number, one: string, many: string): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
+function describeBusy(agents: number, commands: number): string {
+  const parts: string[] = [];
+  if (agents > 0) parts.push(plural(agents, "agent is working", "agents are working"));
+  if (commands > 0) {
+    parts.push(plural(commands, "terminal is running a command", "terminals are running a command"));
+  }
+  return parts.join(" and ");
+}
+
 /**
  * Decide what a quit does to running sessions, asking first when it would
  * stop something that is busy. Resolves with null if the quit was cancelled.
  */
 async function resolveQuitSessions(requested?: "keep" | "stop"): Promise<"keep" | "stop" | null> {
   const mode = requested ?? workspaceManager.getConfig().sessionsOnQuit ?? "keep";
-  let busy = { total: 0, agents: 0, commands: 0 };
+  // Daemon-hosted sessions can be kept. In-process ones (no daemon) run
+  // inside the app and stop on any quit.
+  let hosted: BusyCount = { total: 0, agents: 0, commands: 0 };
+  let local: BusyCount = { total: 0, agents: 0, commands: 0 };
   try {
-    busy = await countBusySessions();
+    [hosted, local] = await Promise.all([
+      countBusySessions(ptyManager.daemonTerminals()),
+      countBusySessions(ptyManager.localTerminals()),
+    ]);
   } catch (err) {
     console.warn("[main] Could not check for busy sessions:", err);
   }
+  const hostedBusy = hosted.agents + hosted.commands;
+  const localBusy = local.agents + local.commands;
 
-  if (mode === "stop") {
-    if (busy.agents + busy.commands === 0) return "stop";
-    const parts: string[] = [];
-    if (busy.agents > 0) parts.push(plural(busy.agents, "agent is working", "agents are working"));
-    if (busy.commands > 0) {
-      parts.push(plural(busy.commands, "terminal is running a command", "terminals are running a command"));
-    }
+  if (mode === "stop" && hostedBusy > 0) {
     try {
       const { response } = await Utils.showMessageBox({
         type: "warning",
         title: "Quit Tempest",
         message: "Stop sessions that are still running?",
-        detail: `${parts.join(" and ")}. Quitting now will stop them.`,
+        detail:
+          `${describeBusy(hosted.agents + local.agents, hosted.commands + local.commands)}. Quitting now will stop them.` +
+          // "Keep Running" cannot keep these, and the dialog must not imply it can.
+          (localBusy > 0
+            ? ` ${plural(localBusy, "of them runs", "of them run")} inside Tempest itself and will stop either way.`
+            : ""),
         // With the window already closed there is nothing to return to, so
         // cancelling is not offered: it would leave the app running unseen.
         buttons: mainWindowClosed
@@ -3100,12 +3160,36 @@ async function resolveQuitSessions(requested?: "keep" | "stop"): Promise<"keep" 
     }
   }
 
-  if (busy.total > 0) {
+  // Busy sessions that no choice can keep. With the window already closed
+  // there is nothing to cancel back to, so the quit goes ahead as it always
+  // did for in-process terminals.
+  if (localBusy > 0 && !mainWindowClosed) {
+    try {
+      const { response } = await Utils.showMessageBox({
+        type: "warning",
+        title: "Quit Tempest",
+        message: "Quit while sessions are still running?",
+        detail:
+          `${describeBusy(local.agents, local.commands)}. ` +
+          "These sessions run inside Tempest itself (the background session host is not in use), so quitting will stop them.",
+        buttons: ["Quit", "Cancel"],
+        defaultId: 1,
+        cancelId: 1,
+      });
+      if (response !== 0) return null;
+    } catch (err) {
+      console.warn("[main] Quit confirmation failed:", err);
+    }
+  }
+
+  if (mode === "stop") return "stop";
+
+  if (hosted.total > 0) {
     try {
       Utils.showNotification({
         title: "Tempest",
         body:
-          `${plural(busy.total, "session is", "sessions are")} still running in the background. ` +
+          `${plural(hosted.total, "session is", "sessions are")} still running in the background. ` +
           "Reopen Tempest to pick up where you left off, or run `tempest sessions stop --all`.",
       });
     } catch {

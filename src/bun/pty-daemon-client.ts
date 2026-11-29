@@ -141,10 +141,16 @@ export interface DaemonBackendOptions {
 
 /**
  * `replayed`: the event comes from the daemon's journal, not live.
- * `attended`: an app was connected when it happened, so it has been shown
- * before. Live events are attended by definition.
+ * `attended`: an app was connected when it happened, or it has been replayed
+ * to one since, so it has been shown before. Live events are attended.
+ * `historyLost`: the journal no longer has this process's earliest events.
  */
-export type HookCallback = (payload: string, replayed: boolean, attended: boolean) => void;
+export type HookCallback = (
+  payload: string,
+  replayed: boolean,
+  attended: boolean,
+  historyLost: boolean,
+) => void;
 
 interface Mirror {
   pid: number;
@@ -205,6 +211,8 @@ export class DaemonBackend {
   private hookCallbacks: HookCallback[] = [];
   /** Number of the newest hook event handed to callbacks. */
   private lastHookEvent = 0;
+  /** The app has applied the first replay; later ones are confirmed on arrival. */
+  private hooksConfirmed = false;
   /** Which daemon process `lastHookEvent` counts for; a new daemon numbers from 1 again. */
   private daemonIdentity: string | null = null;
   /** The handshake completed on the current socket. */
@@ -273,6 +281,23 @@ export class DaemonBackend {
   setMeta(id: string, meta: unknown): void {
     if (!this.mirrors.get(id)?.running) return;
     this.post({ op: "setMeta", id, meta });
+  }
+
+  /** Add an app-side event to the daemon's hook journal (see `hookNote`). */
+  noteHook(payload: string): void {
+    this.post({ op: "hookNote", payload });
+  }
+
+  /**
+   * Tell the daemon the replayed hook events have been applied, so the next
+   * app to connect gets them as history. Call once the app has acted on the
+   * replay; later replays (after a reconnect) are confirmed as they arrive.
+   */
+  confirmHooksSeen(): void {
+    this.hooksConfirmed = true;
+    if (this.connected && this.lastHookEvent > 0) {
+      this.post({ op: "hooksSeen", upTo: this.lastHookEvent });
+    }
   }
 
   /** Metadata of terminals that were already running when this client connected. */
@@ -456,6 +481,9 @@ export class DaemonBackend {
       }
     }
     for (const event of held) this.deliverHook(event, false);
+    if (this.hooksConfirmed && this.lastHookEvent > 0) {
+      this.post({ op: "hooksSeen", upTo: this.lastHookEvent });
+    }
   }
 
   private deliverHook(event: JournaledHookEvent, replayed: boolean): void {
@@ -463,7 +491,7 @@ export class DaemonBackend {
     this.lastHookEvent = event.n;
     for (const cb of this.hookCallbacks) {
       try {
-        cb(event.payload, replayed, replayed ? event.attended !== false : true);
+        cb(event.payload, replayed, replayed ? event.attended !== false : true, event.historyLost === true);
       } catch (err) {
         console.warn("[pty-daemon] hook callback failed:", err);
       }

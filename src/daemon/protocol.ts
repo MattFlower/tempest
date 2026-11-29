@@ -80,7 +80,20 @@ export type DaemonRequest =
    */
   | { op: "mcpUpstream"; port: number; token: string }
   /** Returns every retained hook event with a number greater than `after`. */
-  | { op: "hooks"; after?: number };
+  | { op: "hooks"; after?: number }
+  /**
+   * Add an event of the app's own to the hook journal, in the same JSON form
+   * a hook sends. For things only the app saw that change what the recorded
+   * hooks mean, so a later launch replays them in order with the rest.
+   */
+  | { op: "hookNote"; payload: string }
+  /**
+   * The app has applied every replayed hook event numbered up to `upTo`, so
+   * they are history for whichever app connects next. Sent once the events
+   * have been acted on, not when they are received: an app that dies during
+   * startup must not use up the news.
+   */
+  | { op: "hooksSeen"; upTo: number };
 
 export type DaemonRequestEnvelope = DaemonRequest & {
   t: "req";
@@ -109,6 +122,8 @@ export interface JournaledHookEvent {
    * been shown this one. Absent means unknown; treat it as true.
    */
   attended?: boolean;
+  /** Earlier events for the same process were dropped from the journal. */
+  historyLost?: boolean;
 }
 
 export type DaemonMessage = DaemonRequestEnvelope | DaemonResponse | DaemonEvent;

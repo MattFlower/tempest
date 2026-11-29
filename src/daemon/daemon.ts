@@ -45,6 +45,8 @@ const DEFAULT_IDLE_EXIT_MS = 30_000;
 const KILL_GRACE_MS = 3_000;
 /** Hook events retained per agent process, and in total, for replay to a returning app. */
 const MAX_HOOK_EVENTS_PER_PID = 200;
+/** Processes remembered as having lost early hook events. */
+const MAX_HOOK_HISTORY_LOST_PIDS = 4096;
 const MAX_HOOK_EVENTS = 4_000;
 const MAX_HOOK_PAYLOAD_BYTES = 256 * 1024;
 /** Cap on the journal's total payload size; the oldest events go first. */
@@ -134,6 +136,8 @@ export class PtyDaemon {
   private hookJournal: Array<{ n: number; pid: number; payload: string; attended: boolean }> = [];
   private hookCounter = 0;
   private hookJournalBytes = 0;
+  /** Processes whose oldest events were dropped while later ones remain. */
+  private hookHistoryLost = new Set<number>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectPolicy: DisconnectPolicy = "kill";
   private holdsLock = false;
@@ -159,6 +163,7 @@ export class PtyDaemon {
         // The agent is gone; its history can no longer affect anything.
         this.hookJournal = this.hookJournal.filter((e) => e.pid !== record.pid);
         this.hookJournalBytes = this.hookJournal.reduce((sum, e) => sum + e.payload.length, 0);
+        this.hookHistoryLost.delete(record.pid);
       }
       this.records.delete(id);
       this.broadcast(encodeJsonFrame({ t: "ev", ev: "exit", id, code }));
@@ -292,6 +297,14 @@ export class PtyDaemon {
     chmodSync(this.paths.hookSocketPath, 0o600);
   }
 
+  private noteHookHistoryLost(pid: number): void {
+    this.hookHistoryLost.add(pid);
+    // Bounded: forget the oldest flags rather than grow for the daemon's life.
+    while (this.hookHistoryLost.size > MAX_HOOK_HISTORY_LOST_PIDS) {
+      this.hookHistoryLost.delete(this.hookHistoryLost.values().next().value!);
+    }
+  }
+
   private recordHookEvent(payload: string): void {
     let pid = 0;
     try {
@@ -313,12 +326,17 @@ export class PtyDaemon {
       const index = this.hookJournal.findIndex((e) => e.pid === pid);
       this.hookJournalBytes -= this.hookJournal[index]!.payload.length;
       this.hookJournal.splice(index, 1);
+      this.noteHookHistoryLost(pid);
     }
     while (
       this.hookJournal.length > 1 &&
       (this.hookJournal.length > MAX_HOOK_EVENTS || this.hookJournalBytes > MAX_HOOK_JOURNAL_BYTES)
     ) {
-      this.hookJournalBytes -= this.hookJournal.shift()!.payload.length;
+      const dropped = this.hookJournal.shift()!;
+      this.hookJournalBytes -= dropped.payload.length;
+      // Kept even when nothing of the process is left in the journal: its
+      // next event still has to say that earlier ones are missing.
+      this.noteHookHistoryLost(dropped.pid);
     }
 
     this.broadcast(encodeJsonFrame({ t: "ev", ev: "hook", n, payload }));
@@ -581,15 +599,33 @@ export class PtyDaemon {
       case "hooks": {
         const after = typeof req.after === "number" ? req.after : 0;
         client.wantsHooks = true;
+        const pending = this.hookJournal.filter((e) => e.n > after);
         this.respond(client, req.rid, {
           ok: true,
           last: this.hookCounter,
-          events: this.hookJournal
-            .filter((e) => e.n > after)
-            .map((e) => ({ n: e.n, payload: e.payload, attended: e.attended })),
+          events: pending.map((e) => ({
+            n: e.n,
+            payload: e.payload,
+            attended: e.attended,
+            ...(this.hookHistoryLost.has(e.pid) ? { historyLost: true } : {}),
+          })),
         });
         return;
       }
+
+      case "hooksSeen": {
+        const upTo = typeof req.upTo === "number" ? req.upTo : 0;
+        for (const e of this.hookJournal) if (e.n <= upTo) e.attended = true;
+        this.respond(client, req.rid, { ok: true });
+        return;
+      }
+
+      case "hookNote":
+        if (typeof req.payload === "string" && req.payload.length <= MAX_HOOK_PAYLOAD_BYTES) {
+          this.recordHookEvent(req.payload);
+        }
+        this.respond(client, req.rid, { ok: true });
+        return;
 
       case "shutdown":
         if (req.killAll) {

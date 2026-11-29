@@ -67,6 +67,8 @@ function writeJson(io: CliIO, value: unknown): void {
   io.stdout(`${JSON.stringify(value, null, 2)}\n`);
 }
 
+import { runSessions } from "./sessions";
+
 export async function runCli(
   argv: string[],
   options: {
@@ -84,6 +86,12 @@ export async function runCli(
   const maxSliceMs = options.waitSliceMs ?? WAIT_SLICE_MS;
 
   let jsonMode = argv.includes("--json");
+
+  // `tempest sessions` talks to tempest-ptyd directly, so it works while the
+  // app is closed, which is exactly when it is needed.
+  if (argv[0] === "sessions") {
+    return runSessions(argv.slice(1), { io, env });
+  }
 
   try {
     const cmd = parseArgs(argv);

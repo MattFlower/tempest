@@ -145,7 +145,7 @@ interface AgentRecord {
  * agent control still works for sessions that outlive an app restart.
  */
 export type PersistedTerminalRecord =
-  | { agent: false; kind: string }
+  | { agent: false; kind: string; workspacePath?: string; cwd?: string }
   | {
       agent: true;
       kind: AgentKind;
@@ -611,7 +611,12 @@ export class ControlService {
     } else if (params.kind) {
       // Explicit non-agent terminal (shell, editor, etc.)
       this.nonAgentTerminalIds.add(params.id);
-      this.deps.persistTerminalRecord?.(params.id, { agent: false, kind: params.kind });
+      this.deps.persistTerminalRecord?.(params.id, {
+        agent: false,
+        kind: params.kind,
+        workspacePath: wsPath,
+        cwd: params.cwd,
+      });
     }
   }
 

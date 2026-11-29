@@ -5,7 +5,7 @@
 // ============================================================
 
 import { mkdirSync, readFileSync, watch, type FSWatcher } from "node:fs";
-import { VCSType } from "../shared/ipc-types";
+import { ActivityState, VCSType } from "../shared/ipc-types";
 import { readdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { homedir, networkInterfaces } from "node:os";
@@ -867,6 +867,68 @@ function openExternalUrl(url: string): { success: boolean; error?: string } {
     return { success: false, error: `Unsupported platform: ${process.platform}` };
   } catch (err) {
     return { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * A session can be running with no tab showing it: the app crashed before
+ * the layout that contained it was saved, or it was started moments before a
+ * quit. Give each one a tab again so nothing runs out of sight. Runs once,
+ * after the webview has restored the saved layout.
+ */
+let untabbedSessionsHandled = false;
+/** Sessions that could not be given a tab (their workspace is gone, or nothing is known about them). */
+let unplacedSessionCount = 0;
+
+async function reopenUntabbedSessions(): Promise<void> {
+  if (untabbedSessionsHandled) return;
+  untabbedSessionsHandled = true;
+  await adoptedTerminals;
+  await ensureWorkspaceManagerInitialized();
+
+  const tabbed = sessionStateManager.collectLiveTerminalIds();
+  const metaById = new Map(ptyManager.adoptedTerminalMeta().map((t) => [t.id, t.meta]));
+  const agentKinds = new Set(["claude", "codex", "pi", "antigravity"]);
+
+  for (const terminal of ptyManager.daemonTerminals()) {
+    if (tabbed.has(terminal.id)) continue;
+    const meta = metaById.get(terminal.id) as PersistedTerminalRecord | undefined;
+    const workspacePath = meta?.workspacePath;
+    const workspace = workspacePath ? workspaceManager.findWorkspaceByPath(workspacePath) : undefined;
+    if (!meta || !workspace) {
+      unplacedSessionCount++;
+      console.warn(
+        `[main] Session ${terminal.id} (pid ${terminal.pid}) is running but has no workspace to show it in`,
+      );
+      continue;
+    }
+    const kind = agentKinds.has(meta.kind) ? meta.kind : "shell";
+    console.log(`[main] Reopening a tab for running session ${terminal.id} in ${workspace.path}`);
+    try {
+      win.webview.rpc.send.openTerminalTab({
+        workspacePath: workspace.path,
+        tab: {
+          id: crypto.randomUUID(),
+          kind,
+          label: meta.agent ? meta.label : "Shell",
+          terminalId: terminal.id,
+          prestarted: true,
+        },
+        focus: false,
+      });
+    } catch (err) {
+      unplacedSessionCount++;
+      console.warn(`[main] Could not reopen a tab for session ${terminal.id}:`, err);
+    }
+  }
+
+  if (unplacedSessionCount > 0) {
+    Utils.showNotification({
+      title: "Tempest",
+      body:
+        `${unplacedSessionCount} background session${unplacedSessionCount === 1 ? " is" : "s are"} ` +
+        "running without a tab. Run `tempest sessions` to see or stop them.",
+    });
   }
 }
 
@@ -2265,6 +2327,7 @@ const rpc: any = (BrowserView.defineRPC as any)({
           sessionStateManager.savePaneState(entry.workspacePath, entry.tree);
         }
         void sessionStateManager.flush();
+        void reopenUntabbedSessions();
       },
 
       // --- Terminal scrollback persistence ---
@@ -2466,7 +2529,11 @@ ApplicationMenu.setApplicationMenu([
       { role: "hideOthers" },
       { role: "showAll" },
       { type: "separator" },
+      // Plain Quit follows the "When Tempest quits" setting. These two say
+      // which outcome you want regardless of it.
       { role: "quit" },
+      { label: "Quit and Keep Sessions Running", action: "quit-keep-sessions" },
+      { label: "Quit and Stop All Sessions", action: "quit-stop-sessions", accelerator: "Cmd+Alt+Q" },
     ],
   },
   {
@@ -2525,6 +2592,14 @@ ApplicationMenu.setApplicationMenu([
 
 ApplicationMenu.on("application-menu-clicked", (event: any) => {
   const action = event?.action ?? event?.data?.action;
+  if (action === "quit-keep-sessions") {
+    quitTempest("keep");
+    return;
+  }
+  if (action === "quit-stop-sessions") {
+    quitTempest("stop");
+    return;
+  }
   if (action && typeof action === "string") {
     (rpc.send as any).menuAction({ action });
   }
@@ -2891,9 +2966,113 @@ async function shutdown(sessions?: "keep" | "stop") {
 let quitApproved = false;
 let quitInProgress = false;
 
-function quitTempest(sessions?: "keep" | "stop"): void {
+/**
+ * Sessions that are in the middle of something: an agent that is working or
+ * waiting on a permission prompt, or a terminal with a command running in it.
+ */
+async function countBusySessions(): Promise<{ total: number; agents: number; commands: number }> {
+  const terminals = ptyManager.daemonTerminals();
+  let agents = 0;
+  let commands = 0;
+  await Promise.all(
+    terminals.map(async ({ pid }) => {
+      const state = activityTracker.activityState(pid);
+      if (state === ActivityState.Working || state === ActivityState.NeedsInput) {
+        agents++;
+        return;
+      }
+      if (state !== undefined) return; // An idle agent
+      // Not an agent we track: a shell is busy when it has a child process.
+      try {
+        const proc = Bun.spawn(["/usr/bin/pgrep", "-P", String(pid)], {
+          stdout: "pipe",
+          stderr: "ignore",
+        });
+        const out = await new Response(proc.stdout).text();
+        if (out.trim().length > 0) commands++;
+      } catch {
+        // If we cannot tell, do not claim it is busy.
+      }
+    }),
+  );
+  return { total: terminals.length, agents, commands };
+}
+
+function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/**
+ * Decide what a quit does to running sessions, asking first when it would
+ * stop something that is busy. Resolves with null if the quit was cancelled.
+ */
+async function resolveQuitSessions(requested?: "keep" | "stop"): Promise<"keep" | "stop" | null> {
+  const mode = requested ?? workspaceManager.getConfig().sessionsOnQuit ?? "keep";
+  let busy = { total: 0, agents: 0, commands: 0 };
+  try {
+    busy = await countBusySessions();
+  } catch (err) {
+    console.warn("[main] Could not check for busy sessions:", err);
+  }
+
+  if (mode === "stop") {
+    if (busy.agents + busy.commands === 0) return "stop";
+    const parts: string[] = [];
+    if (busy.agents > 0) parts.push(plural(busy.agents, "agent is working", "agents are working"));
+    if (busy.commands > 0) {
+      parts.push(plural(busy.commands, "terminal is running a command", "terminals are running a command"));
+    }
+    try {
+      const { response } = await Utils.showMessageBox({
+        type: "warning",
+        title: "Quit Tempest",
+        message: "Stop sessions that are still running?",
+        detail: `${parts.join(" and ")}. Quitting now will stop them.`,
+        buttons: ["Stop and Quit", "Keep Running and Quit", "Cancel"],
+        defaultId: 2,
+        cancelId: 2,
+      });
+      if (response === 0) return "stop";
+      if (response === 1) return "keep";
+      return null;
+    } catch (err) {
+      // Never stop busy sessions on a dialog we could not show.
+      console.warn("[main] Quit confirmation failed; keeping sessions running:", err);
+      return "keep";
+    }
+  }
+
+  if (busy.total > 0) {
+    try {
+      Utils.showNotification({
+        title: "Tempest",
+        body:
+          `${plural(busy.total, "session is", "sessions are")} still running in the background. ` +
+          "Reopen Tempest to pick up where you left off, or run `tempest sessions stop --all`.",
+      });
+    } catch {
+      // Notifications are best-effort
+    }
+  }
+  return "keep";
+}
+
+function quitTempest(requested?: "keep" | "stop"): void {
   if (quitInProgress) return;
   quitInProgress = true;
+  void resolveQuitSessions(requested).then(
+    (sessions) => {
+      if (sessions === null) {
+        quitInProgress = false;
+        return;
+      }
+      finishQuit(sessions);
+    },
+    () => finishQuit("keep"),
+  );
+}
+
+function finishQuit(sessions: "keep" | "stop"): void {
   // A hung shutdown step must not make the app unquittable.
   const forceTimer = setTimeout(() => {
     console.warn("[main] Shutdown did not finish in time; quitting anyway");

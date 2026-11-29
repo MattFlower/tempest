@@ -662,6 +662,21 @@ export class DaemonBackend {
   }
 
   /**
+   * Ask the daemon what it is hosting. Uses only the protocol's frozen core,
+   * so it works against a daemon of any version.
+   */
+  async listTerminals(): Promise<TerminalDescriptor[]> {
+    const res = await this.request({ op: "list" });
+    return res.ok ? ((res.terminals as TerminalDescriptor[] | undefined) ?? []) : [];
+  }
+
+  /** Stop one terminal by id, whether or not this client mirrors it (frozen core). */
+  async stopTerminal(id: string): Promise<boolean> {
+    const res = await this.request({ op: "kill", id });
+    return res.ok;
+  }
+
+  /**
    * Ask the daemon to stop every terminal and exit. Resolves once it has
    * confirmed, with the number of terminals it could not stop.
    */

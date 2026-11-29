@@ -101,7 +101,7 @@ export function App() {
       // Tell the backend which terminal ids the restored tabs now use, so a
       // quit or crash before the next layout change still saves ids that
       // match the running terminals.
-      if (restored.length > 0) api.notifyPaneTreesRestored(restored);
+      api.notifyPaneTreesRestored(restored);
 
       // Restore selected workspace
       if (state.selectedWorkspacePath) {

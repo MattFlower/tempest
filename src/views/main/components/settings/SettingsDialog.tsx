@@ -65,6 +65,7 @@ export function SettingsDialog() {
   const [editor, setEditor] = useState<"nvim" | "monaco">("nvim");
   const [vimMode, setVimMode] = useState(false);
   const [subscriptionQuotasDisabled, setSubscriptionQuotasDisabled] = useState(false);
+  const [keepSessionsOnQuit, setKeepSessionsOnQuit] = useState(true);
   const [defaultPaneKind, setDefaultPaneKind] = useState<DefaultWorkspacePaneKind>(
     DEFAULT_WORKSPACE_PANE_KIND,
   );
@@ -143,6 +144,7 @@ export function SettingsDialog() {
       setAgentControl(cfg.mcpTools?.agentControl !== false);
       setLspDisabled(cfg.lspDisabled ?? false);
       setSubscriptionQuotasDisabled(cfg.subscriptionQuotasDisabled ?? false);
+      setKeepSessionsOnQuit((cfg.sessionsOnQuit ?? "keep") === "keep");
       setPerfLoggingEnabled(cfg.performanceLogging?.enabled ?? false);
       setPerfSlowTaskThresholdMs(
         cfg.performanceLogging?.slowTaskThresholdMs ??
@@ -206,6 +208,7 @@ export function SettingsDialog() {
       mcpTools: { showWebpage, showMermaidDiagram, showMarkdown, agentControl },
       lspDisabled,
       subscriptionQuotasDisabled,
+      sessionsOnQuit: keepSessionsOnQuit ? "keep" : "stop",
       performanceLogging: {
         enabled: perfLoggingEnabled,
         slowTaskThresholdMs: perfSlowTaskThresholdMs,
@@ -304,6 +307,7 @@ export function SettingsDialog() {
       (config.mcpTools?.agentControl !== false) !== agentControl ||
       (config.lspDisabled ?? false) !== lspDisabled ||
       (config.subscriptionQuotasDisabled ?? false) !== subscriptionQuotasDisabled ||
+      ((config.sessionsOnQuit ?? "keep") === "keep") !== keepSessionsOnQuit ||
       (config.performanceLogging?.enabled ?? false) !== perfLoggingEnabled ||
       (config.performanceLogging?.slowTaskThresholdMs ?? DEFAULT_PERF_LOGGING.slowTaskThresholdMs) !== perfSlowTaskThresholdMs ||
       (config.performanceLogging?.eventLoopLagThresholdMs ?? DEFAULT_PERF_LOGGING.eventLoopLagThresholdMs) !== perfEventLoopLagThresholdMs ||
@@ -457,6 +461,8 @@ export function SettingsDialog() {
                 setVimMode={setVimMode}
                 subscriptionQuotasDisabled={subscriptionQuotasDisabled}
                 setSubscriptionQuotasDisabled={setSubscriptionQuotasDisabled}
+                keepSessionsOnQuit={keepSessionsOnQuit}
+                setKeepSessionsOnQuit={setKeepSessionsOnQuit}
               />
             )}
             {activeTab === "notifications" && (
@@ -607,6 +613,8 @@ function GeneralTab({
   setVimMode,
   subscriptionQuotasDisabled,
   setSubscriptionQuotasDisabled,
+  keepSessionsOnQuit,
+  setKeepSessionsOnQuit,
 }: {
   editor: "nvim" | "monaco";
   setEditor: (v: "nvim" | "monaco") => void;
@@ -616,6 +624,8 @@ function GeneralTab({
   setVimMode: (v: boolean) => void;
   subscriptionQuotasDisabled: boolean;
   setSubscriptionQuotasDisabled: (v: boolean) => void;
+  keepSessionsOnQuit: boolean;
+  setKeepSessionsOnQuit: (v: boolean) => void;
 }) {
   return (
     <>
@@ -742,6 +752,20 @@ function GeneralTab({
           value={!subscriptionQuotasDisabled}
           onChange={(enabled) => setSubscriptionQuotasDisabled(!enabled)}
         />
+      </div>
+      <div className="flex items-center justify-between gap-3 py-1">
+        <div className="flex flex-col gap-0.5">
+          <label
+            className="text-[11px] font-semibold"
+            style={{ color: "var(--ctp-subtext0)" }}
+          >
+            Keep Sessions Running on Quit
+          </label>
+          <p className="text-[11px]" style={{ color: "var(--ctp-overlay0)" }}>
+            Terminals and agents keep running in the background when Tempest quits, and reattach the next time it opens. Turn off to stop them on quit. The Tempest menu has both kinds of Quit regardless of this setting.
+          </p>
+        </div>
+        <ToggleSwitch value={keepSessionsOnQuit} onChange={setKeepSessionsOnQuit} />
       </div>
     </>
   );

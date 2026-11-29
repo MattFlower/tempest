@@ -98,6 +98,13 @@ export class PtyManager {
     this.allDaemons().find((d) => d.owns(id))?.setMeta(id, meta);
   }
 
+  /** Every terminal a daemon is currently hosting for this app. */
+  daemonTerminals(): Array<{ id: string; pid: number; build: string }> {
+    return this.allDaemons().flatMap((d) =>
+      d.runningIds().map((id) => ({ id, pid: d.getPid(id)!, build: d.build })),
+    );
+  }
+
   /** Metadata stored with terminals that were found running at launch. */
   adoptedTerminalMeta(): Array<{ id: string; meta: unknown }> {
     return this.allDaemons().flatMap((d) => d.adoptedTerminalMeta());

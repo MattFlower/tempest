@@ -32,6 +32,7 @@ import type {
   SourceRepo,
   TempestWorkspace,
   UsageResponse,
+  SubscriptionUsageResponse,
   VCSType,
   VCSStatusResult,
   VCSCommitResult,
@@ -494,6 +495,10 @@ export interface BunRequests {
   getUsageData: {
     params: { since?: string };
     response: UsageResponse;
+  };
+  getSubscriptionUsage: {
+    params: { forceRefresh?: boolean };
+    response: SubscriptionUsageResponse;
   };
 
   // History

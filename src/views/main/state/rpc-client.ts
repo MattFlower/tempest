@@ -871,6 +871,8 @@ export const api = {
 
   // Usage tracking
   getUsageData: (since?: string) => rpcRequest.getUsageData({ since }),
+  getSubscriptionUsage: (forceRefresh?: boolean) =>
+    rpcRequest.getSubscriptionUsage({ forceRefresh }),
 
   // History
   getHistorySessions: (

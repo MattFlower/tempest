@@ -53,6 +53,7 @@ Tempest supports four terminal-hosted coding agents. Their integration depth dif
 | Activity dots (Working / NeedsInput / Idle) | Yes, via hook events | Partial, via Pi extension | Yes, via hook events (`-c hooks=…`) | Working / Idle via hook events (`.agents/hooks.json` in an `--add-dir` directory) |
 | Permission-prompt integration | Yes | — | NeedsInput dot only (`PermissionRequest` hook) | — (agy has no permission hook) |
 | Keychain env vars | — | Yes (`piEnvVarNames`) | Yes (`codexEnvVarNames`) | Yes (`antigravityEnvVarNames`) |
+| Subscription quotas (footer widget) | Yes (OAuth usage API) | — | Yes (`codex app-server` `account/rateLimits/read`) | Yes (`agy --print "/usage" --output-format json`) |
 
 Codex hooks and MCP are injected per invocation with `-c` overrides (`src/bun/hooks/codex-hook-config.ts`); Tempest never writes to `~/.codex/config.toml` or `~/.codex/hooks.json`. Codex skips hooks whose hash isn't trusted, so before each launch Tempest asks `codex app-server` (`hooks/list`) for the hashes of its own hooks and passes them back as `hooks.state.<key>.trusted_hash` in the same override. If that probe fails (older Codex), the tab launches without hooks and shows no activity dots.
 

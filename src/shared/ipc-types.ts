@@ -243,6 +243,8 @@ export interface AppConfig {
   // Master switch for LSP integration. When true, no language servers spawn
   // anywhere; running servers are torn down and Monaco markers cleared.
   lspDisabled?: boolean;
+  // Disable footer subscription quota widget and background provider polling.
+  subscriptionQuotasDisabled?: boolean;
   /** Formatter system configuration. */
   formatting?: FormattingConfig;
   /** Save-time cleanup (trim trailing whitespace, ensure final newline).
@@ -504,6 +506,51 @@ export interface UsageResponse {
   agentBreakdowns: Record<string, UsageTokens>;
   projectBreakdowns: Record<string, UsageTokens>;
   isStale: boolean;
+}
+
+// --- Subscription Quotas ---
+
+export type SubscriptionProviderId = "claude" | "codex" | "antigravity";
+
+export interface SubscriptionWindow {
+  /** Stable identifier (e.g. "five_hour", "seven_day", "gemini-5h"). */
+  id: string;
+  /** Short human label (e.g. "5h", "Weekly", "Fable · Weekly"). */
+  label: string;
+  /** Optional group heading for multi-bucket providers (e.g. "Gemini Models"). */
+  group?: string;
+  /** Percentage of quota consumed, 0..100. */
+  usedPercent: number;
+  /** Epoch milliseconds when this window resets, or null if unused / unknown. */
+  resetsAt: number | null;
+}
+
+export interface SubscriptionQuota {
+  provider: SubscriptionProviderId;
+  /** Display name shown in the popover ("Claude", "Codex", "Antigravity"). */
+  displayName: string;
+  /** Compact name shown in the footer pill ("Claude", "Codex", "Agy"). */
+  shortName: string;
+  status: "ok" | "loading" | "unavailable" | "error";
+  /** Subscription plan / tier label when available (e.g. "Max 20x", "Pro"). */
+  planLabel?: string;
+  windows: SubscriptionWindow[];
+  /** Window ID whose usedPercent is shown as the headline in the footer bar. */
+  primaryWindowId?: string;
+  /** Optional credits / overage note shown in the popover. */
+  extraNote?: string;
+  /** Diagnostic message when unavailable, errored, or stale. */
+  error?: string;
+  /** Epoch ms when this provider's data was last successfully fetched. */
+  fetchedAt: number | null;
+  /** True when serving cached data after a failed refresh or expiry. */
+  isStale: boolean;
+}
+
+export interface SubscriptionUsageResponse {
+  providers: SubscriptionQuota[];
+  fetchedAt: number | null;
+  isRefreshing: boolean;
 }
 
 // --- Binary Check ---

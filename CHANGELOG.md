@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Subscription quota status widget in the footer showing live `% used` indicators for Claude, Codex, and Antigravity alongside the token usage pills. Clicking it opens a detail popover displaying all three providers' rolling windows (5-hour, weekly, and per-model buckets), plan tiers, reset countdowns, extra credits/usage notes, status/error details for unavailable providers, and a manual Refresh button. Can be disabled in Settings → General (`subscriptionQuotasDisabled`).
 - Hovering or focusing the token/cache usage widget in the bottom toolbar now opens a popup showing full cache utilization details (input, output, cache create, cache read, total tokens, cost, and cache hit rate) with both all-agent totals and a per-agent breakdown (Claude, Antigravity, Codex, Pi, etc.) powered by `ccusage daily --by-agent`. Hovering or focusing the `PROJECT` pill shows the same token and cache utilization metrics for the active workspace (Claude only, matching `ccusage`'s per-project `--instances` support).
 - `bun run typecheck`. The project now type-checks cleanly.
 - Codex tabs now show activity dots (Working / NeedsInput / Idle), driven by Codex's hook events through the same hook script and socket Claude uses. A pending Codex approval prompt shows as NeedsInput.

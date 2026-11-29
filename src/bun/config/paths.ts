@@ -21,6 +21,7 @@ export const SESSION_STATE_FILE = join(TEMPEST_DIR, "session-state.json");
 
 // Usage cache
 export const CCUSAGE_STATE_FILE = join(TEMPEST_DIR, "ccusage-state.json");
+export const SUBSCRIPTION_USAGE_FILE = join(TEMPEST_DIR, "subscription-usage.json");
 
 // History cache
 export const HISTORY_CACHE_FILE = join(TEMPEST_DIR, "history-cache.json");

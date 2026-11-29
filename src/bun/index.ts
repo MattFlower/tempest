@@ -32,6 +32,7 @@ import { TempestHttpServer, generateToken, consumePendingData } from "./http-ser
 import { RemoteTerminalHub } from "./remote-terminal-hub";
 import { perfTrace } from "./perf-trace";
 import { getUsageData } from "./usage/usage-service";
+import { getSubscriptionUsage } from "./usage/subscription-service";
 import { ScheduledWorkManager } from "./scheduled-work/scheduled-work-manager";
 import { HistoryStore } from "./history/history-store";
 import { PiHistoryStore } from "./history/pi-history-store";
@@ -1148,6 +1149,22 @@ const rpc: any = (BrowserView.defineRPC as any)({
       // --- Usage Tracking (Stream F) ---
       getUsageData: async (_params: any) => {
         return await getUsageData(_params?.since);
+      },
+      getSubscriptionUsage: async (params: any) => {
+        const config = workspaceManager.getConfig();
+        if (config.subscriptionQuotasDisabled) {
+          return { providers: [], fetchedAt: null, isRefreshing: false };
+        }
+        return await getSubscriptionUsage({
+          forceRefresh: Boolean(params?.forceRefresh),
+          paths: {
+            codexPath: config.codexPath,
+            antigravityPath: config.antigravityPath,
+            codexEnvVarNames: config.codexEnvVarNames,
+            antigravityEnvVarNames: config.antigravityEnvVarNames,
+            keychain,
+          },
+        });
       },
 
       // --- History (Stream G) ---

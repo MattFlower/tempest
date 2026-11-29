@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentInboxState } from "../../../../shared/ipc-types";
+import { useStore } from "../../state/store";
 import {
   formatMessagePreview,
   formatPendingHeadline,
@@ -11,6 +12,7 @@ import {
 function makeState(overrides: Partial<AgentInboxState>): AgentInboxState {
   return {
     terminalId: "t1",
+    version: 1,
     pendingCount: 1,
     userTyping: false,
     messages: [
@@ -96,5 +98,24 @@ describe("agent-inbox-helpers", () => {
 
     expect(formatShortTime("invalid")).toBe("");
     expect(formatShortTime("2026-11-29T12:05:00.000Z")).toMatch(/^\d{2}:\d{2}$/);
+  });
+
+  it("prevents stale hydration snapshots from overwriting newer inbox pushes in the store", () => {
+    const store = useStore.getState();
+    store.clearAgentInboxState("term-race");
+
+    // Newer push (version 2, 1 pending) arrives BEFORE older hydration snapshot (version 1, 0 pending)
+    store.setAgentInboxState(makeState({ terminalId: "term-race", version: 2, pendingCount: 1 }));
+    store.setAgentInboxState(makeState({ terminalId: "term-race", version: 1, pendingCount: 0, messages: [] }));
+    expect(useStore.getState().agentInboxByTerminalId["term-race"]?.pendingCount).toBe(1);
+    expect(useStore.getState().agentInboxVersions["term-race"]).toBe(2);
+
+    // Newer push clears banner (version 3, 0 pending), then late stale snapshot (version 2, 1 pending) arrives -> must NOT resurrect banner
+    store.setAgentInboxState(makeState({ terminalId: "term-race", version: 3, pendingCount: 0, messages: [] }));
+    expect(useStore.getState().agentInboxByTerminalId["term-race"]).toBeUndefined();
+    store.setAgentInboxState(makeState({ terminalId: "term-race", version: 2, pendingCount: 1 }));
+    expect(useStore.getState().agentInboxByTerminalId["term-race"]).toBeUndefined();
+
+    store.clearAgentInboxState("term-race");
   });
 });

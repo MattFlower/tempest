@@ -196,10 +196,6 @@ export const AGENT_CONTROL_MCP_TOOLS = [
           type: "boolean",
           description: "Suppress the [Tempest message from ...] sender header.",
         },
-        enter: {
-          type: "boolean",
-          description: "Whether to press Enter after writing the message. Defaults to true.",
-        },
       },
       required: ["target_id", "message"],
       additionalProperties: false,
@@ -538,11 +534,11 @@ export async function callAgentControlMcpTool(
       }
 
       case "send_agent_message": {
-        if (rawArgs.raw !== undefined || rawArgs.now !== undefined) {
+        if (rawArgs.raw !== undefined || rawArgs.now !== undefined || rawArgs.enter !== undefined) {
           throw new ControlError(
             400,
             "unsupported_option",
-            "raw and now overrides are not exposed over MCP; messages always use safe queueing and sanitization",
+            "raw, now, and enter overrides are not exposed over MCP; messages always use safe queueing, sanitization, and clean submission",
           );
         }
         const targetId = expectOptionalString(rawArgs, "target_id") ?? "";
@@ -557,7 +553,7 @@ export async function callAgentControlMcpTool(
           noHeader: expectOptionalBoolean(rawArgs, "no_header"),
           raw: false,
           now: false,
-          enter: expectOptionalBoolean(rawArgs, "enter"),
+          enter: true,
         });
         return toolJsonSuccess(res);
       }

@@ -752,7 +752,7 @@ describe("ControlService", () => {
     expect(res.exitCode).toBe(ControlExitCode.Idle);
   });
 
-  it("serializes concurrent PTY writes and strips escape/control bytes from non-raw messages", async () => {
+  it("serializes concurrent forced PTY writes and defers concurrent normal sends via chain-head re-check", async () => {
     const h = makeHarness();
     cleanups.push(h.cleanup);
     // Use a small submitDelayMs on a dedicated service to exercise concurrency
@@ -772,6 +772,7 @@ describe("ControlService", () => {
       getMcpConnection: () => null,
       openTerminalTab: () => {},
       submitDelayMs: 25,
+      userTypingGraceMs: 2_000,
     });
     cleanups.push(() => slowService.dispose());
 
@@ -783,14 +784,17 @@ describe("ControlService", () => {
       cwd: h.workspaces[0]!.path,
     });
 
+    // Forced (`now: true`) concurrent writes still serialize without interleaving and sanitize control bytes
     await Promise.all([
       slowService.sendAgentMessage({
         targetId: "claude-ser",
         message: "first\nline\x1b[201~injected\x03",
+        now: true,
       }),
       slowService.sendAgentMessage({
         targetId: "claude-ser",
         message: "second message",
+        now: true,
       }),
     ]);
 
@@ -801,6 +805,33 @@ describe("ControlService", () => {
     expect(writes[1]).toBe("\r");
     expect(writes[2]).toBe("second message");
     expect(writes[3]).toBe("\r");
+
+    // Normal concurrent sends: #1 delivers immediately while #2 re-checks at chain head and queues!
+    h.activityTracker.handleEvent({ eventType: "stop", pid: 6301, cwd: h.workspaces[0]!.path });
+    const [r1, r2] = await Promise.all([
+      slowService.sendAgentMessage({ targetId: "claude-ser", message: "turn 1" }),
+      slowService.sendAgentMessage({ targetId: "claude-ser", message: "turn 2" }),
+    ]);
+    expect(r1.delivered).toBe("immediate");
+    expect(r2.delivered).toBe("queued");
+    expect(h.ptyManager.getWrites("claude-ser").join("")).not.toContain("turn 2");
+
+    // When user starts typing during send #1's paste delay on an agent without idle hooks (Pi),
+    // send #2 re-checks typing at chain head and queues instead of clobbering the user's draft!
+    h.ptyManager.registerExisting("pi-ser", 6302);
+    slowService.registerUiTerminal({
+      id: "pi-ser",
+      kind: "pi",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    const p1 = slowService.sendAgentMessage({ targetId: "pi-ser", message: "alpha\nbeta" });
+    const p2 = slowService.sendAgentMessage({ targetId: "pi-ser", message: "gamma" });
+    slowService.recordUserTerminalInput("pi-ser", "user started typing");
+    const [pr1, pr2] = await Promise.all([p1, p2]);
+    expect(pr1.delivered).toBe("immediate");
+    expect(pr2.delivered).toBe("queued");
+    expect(h.ptyManager.getWrites("pi-ser").join("")).not.toContain("gamma");
   });
 
   it("clears inherited TEMPEST_* env vars for non-agent PTYs and rejects self-wait / empty messages", async () => {
@@ -1176,11 +1207,16 @@ describe("ControlService", () => {
       cwd: h.workspaces[0]!.path,
     });
 
-    // Send 55 messages -> ring buffer retains most recent 50
+    // Send 55 messages (with stop between turns) -> ring buffer retains most recent 50
     for (let i = 1; i <= 55; i++) {
       await h.service.sendAgentMessage({
         targetId: "agent-inbox",
         message: `msg-${i}`,
+      });
+      h.activityTracker.handleEvent({
+        eventType: "stop",
+        pid: 6902,
+        cwd: h.workspaces[0]!.path,
       });
     }
 
@@ -1337,5 +1373,288 @@ describe("ControlService", () => {
     h.ptyManager.exit("coord-dismiss");
     h.service.handleTerminalExit("coord-dismiss", 0);
     expect(events[events.length - 1]!.pendingCount).toBe(0);
+  });
+
+  it("queues enter=false messages when busy/typing, preserves held replies on sender close, keeps pending items past 50-entry trim, and marks failed PTY writes honestly", async () => {
+    const events: Array<import("../../shared/ipc-types").AgentInboxState> = [];
+    const h = makeHarness({
+      submitDelayMs: 30,
+      userTypingGraceMs: 5_000,
+      onAgentInboxChanged: (state) => events.push(state),
+    });
+    cleanups.push(h.cleanup);
+
+    // 1. MAJOR 1: enter: false still queues when working or typing, and delivers without \r on flush
+    h.ptyManager.registerExisting("claude-noenter", 7101);
+    h.service.registerUiTerminal({
+      id: "claude-noenter",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    h.activityTracker.handleEvent({
+      eventType: "user_prompt",
+      pid: 7101,
+      cwd: h.workspaces[0]!.path,
+    });
+    const noEnterRes = await h.service.sendAgentMessage({
+      targetId: "claude-noenter",
+      message: "draft snippet",
+      enter: false,
+    });
+    expect(noEnterRes.delivered).toBe("queued");
+    expect(h.ptyManager.getWrites("claude-noenter")).toEqual([]);
+    h.activityTracker.handleEvent({
+      eventType: "stop",
+      pid: 7101,
+      cwd: h.workspaces[0]!.path,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(h.ptyManager.getWrites("claude-noenter")).toEqual(["draft snippet"]);
+
+    // 2. MAJOR 6: closing a sender tab preserves its already-accepted held reply for the parent
+    h.ptyManager.registerExisting("parent-close", 7102);
+    h.service.registerUiTerminal({
+      id: "parent-close",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    const worker = await h.service.launchAgent({
+      agent: "codex",
+      prompt: "Quick check",
+      workspace: h.workspaces[0]!.path,
+      fromAgentId: "parent-close",
+    });
+    await h.service.waitAgent({
+      targetId: worker.id,
+      callerAgentId: "parent-close",
+      sliceMs: 50,
+    });
+    const heldReply = await h.service.replyToSender({
+      callerAgentId: worker.id,
+      message: "Survives sender tab close",
+    });
+    expect(heldReply.delivered).toBe("held");
+    // Sender tab is explicitly closed before parent resumes wait
+    h.ptyManager.exit(worker.id);
+    h.service.handleTerminalClosed(worker.id);
+    const nextWait = await h.service.waitAgent({
+      targetId: worker.id,
+      callerAgentId: "parent-close",
+      sliceMs: 1_000,
+    });
+    expect(nextWait.status).toBe("message");
+    expect(nextWait.message?.text).toBe("Survives sender tab close");
+
+    // 3. MINOR 1: >50 messages do not evict active queued pending entries
+    h.ptyManager.registerExisting("claude-many", 7103);
+    h.service.registerUiTerminal({
+      id: "claude-many",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    h.activityTracker.handleEvent({
+      eventType: "user_prompt",
+      pid: 7103,
+      cwd: h.workspaces[0]!.path,
+    });
+    for (let i = 1; i <= 55; i++) {
+      await h.service.sendAgentMessage({ targetId: "claude-many", message: `queued-${i}` });
+    }
+    const pending55 = h.service.getAgentMessages({
+      targetId: "claude-many",
+      pendingOnly: true,
+      limit: 100,
+    });
+    expect(pending55.messages).toHaveLength(55);
+    expect(pending55.messages[0]!.text).toBe("queued-1");
+    expect(pending55.messages[54]!.text).toBe("queued-55");
+
+    // 4. MAJOR 5: PTY exit between paste and Enter marks inbox entry "failed" (not "delivered")
+    h.ptyManager.registerExisting("claude-die", 7104);
+    h.service.registerUiTerminal({
+      id: "claude-die",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    h.activityTracker.handleEvent({
+      eventType: "user_prompt",
+      pid: 7104,
+      cwd: h.workspaces[0]!.path,
+    });
+    await h.service.sendAgentMessage({ targetId: "claude-die", message: "Will fail mid-write" });
+    const deliverPromise = h.service.deliverPendingMessagesNow("claude-die");
+    // Kill PTY during the 30ms pre-Enter delay (after payload write, before \r)
+    await new Promise((r) => setTimeout(r, 5));
+    h.ptyManager.exit("claude-die");
+    const deliverRes = await deliverPromise;
+    expect(deliverRes.deliveredCount).toBe(0);
+    const dieInbox = h.service.getAgentMessages({ targetId: "claude-die" });
+    expect(dieInbox.messages[0]!.status).toBe("failed");
+
+    // 5. MINOR 2: monotonic version increments on every inbox push
+    const manyEvents = events.filter((e) => e.terminalId === "claude-many");
+    expect(manyEvents.length).toBeGreaterThanOrEqual(55);
+    for (let i = 1; i < manyEvents.length; i++) {
+      expect(manyEvents[i]!.version).toBeGreaterThan(manyEvents[i - 1]!.version);
+    }
+  });
+
+  it("buffers human typing during paste-to-Enter delay, drains mixed enter batches at turn boundaries, retries missed flush wakeups, caps held+queued pending, and marks exit failures cleanly", async () => {
+    const h = makeHarness({ submitDelayMs: 40, userTypingGraceMs: 5_000 });
+    cleanups.push(h.cleanup);
+
+    // 1. MAJOR 2: human typing during an active agent paste→Enter delay lands AFTER \r (never mixed into paste)
+    h.ptyManager.registerExisting("claude-midpaste", 7201);
+    h.service.registerUiTerminal({
+      id: "claude-midpaste",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    const send1 = h.service.sendAgentMessage({
+      targetId: "claude-midpaste",
+      message: "agent msg",
+    });
+    // User types during the 40ms pre-Enter delay
+    await new Promise((r) => setTimeout(r, 10));
+    h.service.handleHumanTerminalInput("claude-midpaste", "human draft");
+    // Second send while user is typing must queue
+    const send2 = h.service.sendAgentMessage({
+      targetId: "claude-midpaste",
+      message: "later msg",
+    });
+    const [r1, r2] = await Promise.all([send1, send2]);
+    expect(r1.delivered).toBe("immediate");
+    expect(r2.delivered).toBe("queued");
+    // Exact write order MUST be [agent payload, "\r", human draft] — never [agent payload, human draft, "\r"]
+    expect(h.ptyManager.getWrites("claude-midpaste")).toEqual([
+      "agent msg",
+      "\r",
+      "human draft",
+    ]);
+
+    // 2. MAJOR 5: mixed [enter: true, enter: false] queue drains only the first turn batch on stop
+    h.ptyManager.registerExisting("claude-mixed", 7202);
+    h.service.registerUiTerminal({
+      id: "claude-mixed",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    h.activityTracker.handleEvent({ eventType: "user_prompt", pid: 7202, cwd: h.workspaces[0]!.path });
+    await h.service.sendAgentMessage({ targetId: "claude-mixed", message: "turn A", enter: true });
+    await h.service.sendAgentMessage({ targetId: "claude-mixed", message: "draft B", enter: false });
+    h.activityTracker.handleEvent({ eventType: "stop", pid: 7202, cwd: h.workspaces[0]!.path });
+    await new Promise((r) => setTimeout(r, 80));
+    // Only "turn A" + "\r" was written; "draft B" waits for the next turn boundary!
+    expect(h.ptyManager.getWrites("claude-mixed")).toEqual(["turn A", "\r"]);
+    expect(h.service.getPendingInboxState("claude-mixed").pendingCount).toBe(1);
+    h.activityTracker.handleEvent({ eventType: "stop", pid: 7202, cwd: h.workspaces[0]!.path });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(h.ptyManager.getWrites("claude-mixed")).toEqual(["turn A", "\r", "draft B"]);
+
+    // 3. MAJOR 4: fast stop arriving while an in-flight flush is still sleeping retries queued work in finally
+    h.ptyManager.registerExisting("claude-wakeup", 7203);
+    h.service.registerUiTerminal({
+      id: "claude-wakeup",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    h.activityTracker.handleEvent({ eventType: "user_prompt", pid: 7203, cwd: h.workspaces[0]!.path });
+    await h.service.sendAgentMessage({ targetId: "claude-wakeup", message: "batch 1" });
+    // Trigger flush #1 (now inside 40ms paste→Enter delay with flushingTerminals set)
+    h.activityTracker.handleEvent({ eventType: "stop", pid: 7203, cwd: h.workspaces[0]!.path });
+    await new Promise((r) => setTimeout(r, 5));
+    // Queue batch 2 while flush #1 is still in flight, then emit fast stop BEFORE flush #1 finishes
+    const q2 = await h.service.sendAgentMessage({ targetId: "claude-wakeup", message: "batch 2" });
+    expect(q2.delivered).toBe("queued");
+    h.activityTracker.handleEvent({ eventType: "stop", pid: 7203, cwd: h.workspaces[0]!.path });
+    // Once flush #1 completes, finally MUST automatically drain batch 2 without stranding it!
+    await new Promise((r) => setTimeout(r, 150));
+    expect(h.ptyManager.getWrites("claude-wakeup").join("")).toContain("batch 1");
+    expect(h.ptyManager.getWrites("claude-wakeup").join("")).toContain("batch 2");
+    expect(h.service.getPendingInboxState("claude-wakeup").pendingCount).toBe(0);
+
+    // 4. MINOR 2: held + queued share the 100-message pending cap (101st fails with 429 queue_full)
+    h.ptyManager.registerExisting("parent-cap", 7204);
+    h.service.registerUiTerminal({
+      id: "parent-cap",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    const capWorker = await h.service.launchAgent({
+      agent: "codex",
+      prompt: "Burst",
+      workspace: h.workspaces[0]!.path,
+      fromAgentId: "parent-cap",
+    });
+    await h.service.waitAgent({ targetId: capWorker.id, callerAgentId: "parent-cap", sliceMs: 50 });
+    for (let i = 0; i < 100; i++) {
+      const r = await h.service.replyToSender({ callerAgentId: capWorker.id, message: `h-${i}` });
+      expect(r.delivered).toBe("held");
+    }
+    await expect(
+      h.service.replyToSender({ callerAgentId: capWorker.id, message: "h-overflow" }),
+    ).rejects.toMatchObject({ status: 429, code: "queue_full" });
+
+    // 5. MINOR 3: recipient exit marks undelivered messages "failed", NOT "dismissed"
+    h.ptyManager.registerExisting("claude-exit-fail", 7205);
+    h.service.registerUiTerminal({
+      id: "claude-exit-fail",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    h.activityTracker.handleEvent({ eventType: "user_prompt", pid: 7205, cwd: h.workspaces[0]!.path });
+    await h.service.sendAgentMessage({ targetId: "claude-exit-fail", message: "never delivered" });
+    h.ptyManager.exit("claude-exit-fail");
+    h.service.handleTerminalExit("claude-exit-fail", 0);
+    const afterExit = h.service.getAgentMessages({ targetId: "claude-exit-fail" });
+    expect(afterExit.messages[0]!.status).toBe("failed");
+
+    // 6. [enter: false, enter: true] auto-flush does not strand the subsequent enter: true item
+    h.ptyManager.registerExisting("claude-ft", 7206);
+    h.service.registerUiTerminal({
+      id: "claude-ft",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    h.activityTracker.handleEvent({ eventType: "user_prompt", pid: 7206, cwd: h.workspaces[0]!.path });
+    await h.service.sendAgentMessage({ targetId: "claude-ft", message: "prefix ", enter: false });
+    await h.service.sendAgentMessage({ targetId: "claude-ft", message: "suffix", enter: true });
+    h.activityTracker.handleEvent({ eventType: "stop", pid: 7206, cwd: h.workspaces[0]!.path });
+    await new Promise((r) => setTimeout(r, 120));
+    expect(h.ptyManager.getWrites("claude-ft")).toEqual(["prefix ", "suffix", "\r"]);
+    expect(h.service.getPendingInboxState("claude-ft").pendingCount).toBe(0);
+
+    // 7. Buffered human draft survives the agent's own user_prompt hook, and Ctrl-C aborts pending Enter
+    h.activityTracker.handleEvent({ eventType: "user_prompt", pid: 7201, cwd: h.workspaces[0]!.path });
+    // Even after user_prompt fired for "agent msg", "human draft" is STILL protected as actively typing!
+    expect(h.service.getAgentMessages({ targetId: "claude-midpaste" }).userTyping).toBe(true);
+
+    h.ptyManager.registerExisting("claude-ctrlc", 7207);
+    h.service.registerUiTerminal({
+      id: "claude-ctrlc",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    const abortedSend = h.service.sendAgentMessage({
+      targetId: "claude-ctrlc",
+      message: "cancel me",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    h.service.handleHumanTerminalInput("claude-ctrlc", "oops");
+    h.service.handleHumanTerminalInput("claude-ctrlc", "\x03");
+    await expect(abortedSend).rejects.toMatchObject({ code: "delivery_failed" });
+    // Preserves already-buffered human text + Ctrl-C in exact keystroke order without sending agent's \r
+    expect(h.ptyManager.getWrites("claude-ctrlc")).toEqual(["cancel me", "oops\x03"]);
   });
 });

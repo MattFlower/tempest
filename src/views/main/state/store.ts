@@ -48,6 +48,7 @@ export interface TempestStore {
 
   // --- Deferred incoming agent messages (per terminalId) ---
   agentInboxByTerminalId: Record<string, AgentInboxState>;
+  agentInboxVersions: Record<string, number>;
   setAgentInboxState: (state: AgentInboxState) => void;
   clearAgentInboxState: (terminalId: string) => void;
 
@@ -211,25 +212,39 @@ export const useStore = create<TempestStore>((set) => ({
   workspaceActivity: {},
 
   agentInboxByTerminalId: {},
+  agentInboxVersions: {},
   setAgentInboxState: (inboxState) =>
     set((s) => {
+      const prevVersion = s.agentInboxVersions[inboxState.terminalId] ?? 0;
+      // Ignore stale hydration snapshots that arrive after a newer push.
+      if (inboxState.version < prevVersion) return {};
+      const nextVersions =
+        inboxState.version === prevVersion
+          ? s.agentInboxVersions
+          : { ...s.agentInboxVersions, [inboxState.terminalId]: inboxState.version };
       if (inboxState.pendingCount <= 0) {
-        if (!(inboxState.terminalId in s.agentInboxByTerminalId)) return {};
+        if (!(inboxState.terminalId in s.agentInboxByTerminalId)) {
+          return nextVersions === s.agentInboxVersions ? {} : { agentInboxVersions: nextVersions };
+        }
         const { [inboxState.terminalId]: _removed, ...rest } = s.agentInboxByTerminalId;
-        return { agentInboxByTerminalId: rest };
+        return { agentInboxByTerminalId: rest, agentInboxVersions: nextVersions };
       }
       return {
         agentInboxByTerminalId: {
           ...s.agentInboxByTerminalId,
           [inboxState.terminalId]: inboxState,
         },
+        agentInboxVersions: nextVersions,
       };
     }),
   clearAgentInboxState: (terminalId) =>
     set((s) => {
-      if (!(terminalId in s.agentInboxByTerminalId)) return {};
-      const { [terminalId]: _removed, ...rest } = s.agentInboxByTerminalId;
-      return { agentInboxByTerminalId: rest };
+      const hasInbox = terminalId in s.agentInboxByTerminalId;
+      const hasVer = terminalId in s.agentInboxVersions;
+      if (!hasInbox && !hasVer) return {};
+      const { [terminalId]: _removed, ...restInbox } = s.agentInboxByTerminalId;
+      const { [terminalId]: _removedVer, ...restVer } = s.agentInboxVersions;
+      return { agentInboxByTerminalId: restInbox, agentInboxVersions: restVer };
     }),
 
   isTabDragActive: false,

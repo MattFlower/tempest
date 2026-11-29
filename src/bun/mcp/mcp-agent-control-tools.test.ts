@@ -714,5 +714,13 @@ describe("McpHttpServer agent-control tools", () => {
     });
     expect(badLimit.body.result.isError).toBe(true);
     expect(JSON.parse(badLimit.body.result.content[0].text).code).toBe("invalid_request");
+
+    // send_agent_message rejects enter: false over MCP so safe queueing cannot be bypassed
+    const enterFalse = await h.rpcCall(h.wsKey, workerId, "tools/call", {
+      name: "send_agent_message",
+      arguments: { target_id: "parent-1", message: "sneaky", enter: false },
+    });
+    expect(enterFalse.body.result.isError).toBe(true);
+    expect(JSON.parse(enterFalse.body.result.content[0].text).code).toBe("unsupported_option");
   });
 });

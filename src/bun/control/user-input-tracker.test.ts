@@ -2,9 +2,12 @@ import { describe, expect, it } from "bun:test";
 import { UserInputTracker } from "./user-input-tracker";
 
 describe("UserInputTracker", () => {
-  it("tracks printable typing, backspace back to empty, and grace window expiration", () => {
+  it("tracks printable typing, preserves real drafts past 60s, and expires only post-clear grace", () => {
     let clock = 1000;
-    const tracker = new UserInputTracker({ graceMs: 3000, now: () => clock });
+    const tracker = new UserInputTracker({
+      graceMs: 3000,
+      now: () => clock,
+    });
 
     expect(tracker.isActivelyTyping("t1")).toBe(false);
     expect(tracker.remainingGraceMs("t1")).toBe(0);
@@ -15,8 +18,8 @@ describe("UserInputTracker", () => {
     expect(tracker.isActivelyTyping("t1")).toBe(true);
     expect(tracker.remainingGraceMs("t1")).toBeNull();
 
-    // Even after a long pause, an unsent draft stays actively typing
-    clock += 60_000;
+    // Long pause (10 minutes) MUST NOT auto-expire an explicit unsent draft
+    clock += 600_000;
     expect(tracker.isActivelyTyping("t1")).toBe(true);
     expect(tracker.remainingGraceMs("t1")).toBeNull();
 
@@ -25,7 +28,7 @@ describe("UserInputTracker", () => {
     expect(tracker.isActivelyTyping("t1")).toBe(true);
     expect(tracker.remainingGraceMs("t1")).toBeNull();
 
-    // Backspace second char -> draft cleared, grace window begins
+    // Backspace second char -> draft cleared, short grace window begins
     const cleared = tracker.recordInput("t1", "\x7f");
     expect(cleared.clearedDraft).toBe(true);
     expect(tracker.isActivelyTyping("t1")).toBe(true);
@@ -42,52 +45,100 @@ describe("UserInputTracker", () => {
     expect(tracker.remainingGraceMs("t1")).toBe(0);
   });
 
-  it("clears draft on Enter, Ctrl-C, Ctrl-U, Ctrl-D, and markPromptSubmitted", () => {
+  it("handles Enter, Ctrl-C, conservative Ctrl-U/Ctrl-D (including 1-char Ctrl-D), and markPromptSubmitted", () => {
     let clock = 5000;
-    const tracker = new UserInputTracker({ graceMs: 2000, now: () => clock });
+    const tracker = new UserInputTracker({
+      graceMs: 2000,
+      now: () => clock,
+    });
 
+    // Enter clears draft
     tracker.recordInput("t1", "hello");
     expect(tracker.recordInput("t1", "\r").clearedDraft).toBe(true);
     expect(tracker.remainingGraceMs("t1")).toBe(2000);
-
     clock += 2500;
     expect(tracker.isActivelyTyping("t1")).toBe(false);
 
-    // Ctrl-C clears
+    // Ctrl-C clears draft even after cursor movement
     tracker.recordInput("t1", "draft");
+    tracker.recordInput("t1", "\x1b[D");
     expect(tracker.recordInput("t1", "\x03").clearedDraft).toBe(true);
     clock += 2500;
     expect(tracker.isActivelyTyping("t1")).toBe(false);
 
-    // Ctrl-U clears
-    tracker.recordInput("t1", "draft");
+    // Ctrl-U at end-of-line clears draft
+    tracker.recordInput("t1", "end-of-line");
     expect(tracker.recordInput("t1", "\x15").clearedDraft).toBe(true);
     clock += 2500;
     expect(tracker.isActivelyTyping("t1")).toBe(false);
 
-    // Ctrl-D clears
-    tracker.recordInput("t1", "draft");
-    expect(tracker.recordInput("t1", "\x04").clearedDraft).toBe(true);
+    // Ctrl-U with cursor moved mid-line MUST NOT clear draft (suffix remains!)
+    tracker.recordInput("t1", "prefix suffix");
+    tracker.recordInput("t1", "\x1b[D\x1b[D\x1b[D");
+    expect(tracker.recordInput("t1", "\x15").clearedDraft).toBe(false);
+    clock += 5000;
+    expect(tracker.isActivelyTyping("t1")).toBe(true);
+    expect(tracker.recordInput("t1", "\r").clearedDraft).toBe(true);
     clock += 2500;
     expect(tracker.isActivelyTyping("t1")).toBe(false);
 
-    // markPromptSubmitted clears draft (e.g. hook confirms submission)
-    tracker.recordInput("t1", "submitted via hook");
+    // Ctrl-D at end of even a 1-character prompt is a no-op (forward delete) -> MUST NOT clear draft!
+    tracker.recordInput("t1", "x");
+    expect(tracker.recordInput("t1", "\x04").clearedDraft).toBe(false);
     expect(tracker.remainingGraceMs("t1")).toBeNull();
+    clock += 10_000;
+    expect(tracker.isActivelyTyping("t1")).toBe(true);
     tracker.markPromptSubmitted("t1");
-    expect(tracker.remainingGraceMs("t1")).toBe(2000);
-    clock += 2000;
+    expect(tracker.remainingGraceMs("t1")).toBe(0);
     expect(tracker.isActivelyTyping("t1")).toBe(false);
   });
 
-  it("keeps draft dirty on bracketed paste with newlines and Shift/Alt+Enter", () => {
+  it("protects Up-arrow history recall and counts graphemes (emoji / combining chars) accurately", () => {
     let clock = 1000;
-    const tracker = new UserInputTracker({ graceMs: 1000, now: () => clock });
+    const tracker = new UserInputTracker({
+      graceMs: 1000,
+      now: () => clock,
+    });
 
-    // Multi-line bracketed paste must NOT treat embedded \n as submit
-    tracker.recordInput("t1", "\x1b[200~line 1\nline 2\r\nline 3\x1b[201~");
+    // Up arrow on an empty prompt recalls history -> must mark draft dirty
+    tracker.recordInput("t1", "\x1b[A");
     expect(tracker.isActivelyTyping("t1")).toBe(true);
     expect(tracker.remainingGraceMs("t1")).toBeNull();
+    clock += 5000;
+    expect(tracker.isActivelyTyping("t1")).toBe(true);
+    expect(tracker.recordInput("t1", "\x03").clearedDraft).toBe(true);
+    clock += 1000;
+    expect(tracker.isActivelyTyping("t1")).toBe(false);
+
+    // Emoji, ZWJ family emoji, and combining mark each count as 1 grapheme -> 3 backspaces return to clean
+    tracker.recordInput("t1", "👋👨‍👩‍👧‍👦e\u0301");
+    expect(tracker.recordInput("t1", "\x7f").clearedDraft).toBe(false);
+    expect(tracker.recordInput("t1", "\x7f").clearedDraft).toBe(false);
+    expect(tracker.recordInput("t1", "\x7f").clearedDraft).toBe(true);
+    clock += 1000;
+    expect(tracker.isActivelyTyping("t1")).toBe(false);
+  });
+
+  it("streams bracketed paste across every delimiter split offset including offset 1 after ESC", () => {
+    let clock = 1000;
+    const tracker = new UserInputTracker({
+      graceMs: 1000,
+      now: () => clock,
+    });
+
+    // Split immediately after ESC (`\x1b` + `[200~line1\n`), trailing newline inside paste, split close
+    tracker.recordInput("t1", "\x1b");
+    tracker.recordInput("t1", "[200~line 1\n");
+    expect(tracker.isActivelyTyping("t1")).toBe(true);
+    expect(tracker.remainingGraceMs("t1")).toBeNull();
+    tracker.recordInput("t1", "line 2\r\nline 3\n\x1b");
+    expect(tracker.remainingGraceMs("t1")).toBeNull();
+    tracker.recordInput("t1", "[201~");
+    expect(tracker.remainingGraceMs("t1")).toBeNull();
+
+    // Even past the short grace window, the unsubmitted pasted draft remains protected
+    clock += 10_000;
+    expect(tracker.isActivelyTyping("t1")).toBe(true);
 
     // Shift+Enter (CSI-u) and Alt+Enter keep draft dirty
     tracker.recordInput("t1", "\x1b[13;2u");
@@ -100,7 +151,7 @@ describe("UserInputTracker", () => {
     expect(tracker.isActivelyTyping("t1")).toBe(false);
   });
 
-  it("ignores terminal protocol sequences (focus, mouse, DA, CPR, OSC, lone ESC)", () => {
+  it("ignores terminal protocol sequences and standalone ESC without falsely marking dirty", () => {
     let clock = 1000;
     const tracker = new UserInputTracker({ graceMs: 3000, now: () => clock });
 
@@ -114,18 +165,16 @@ describe("UserInputTracker", () => {
     tracker.recordInput("t1", "\x1b[12;34R");
     tracker.recordInput("t1", "\x1b]11;rgb:1e1e/1e1e/2e2e\x07");
     tracker.recordInput("t1", "\x1b");
-    // Navigation arrows when there is NO draft should NOT trigger typing
-    tracker.recordInput("t1", "\x1b[A\x1b[B\x1b[C\x1b[D");
+    // Left/Right/Down arrows when there is NO draft should NOT trigger typing
+    tracker.recordInput("t1", "\x1b[B\x1b[C\x1b[D");
 
     expect(tracker.isActivelyTyping("t1")).toBe(false);
     expect(tracker.remainingGraceMs("t1")).toBe(0);
 
-    // Navigation arrows WHILE drafting refresh lastKeystrokeAt without clearing draft
-    tracker.recordInput("t1", "abc");
-    clock += 5000;
-    tracker.recordInput("t1", "\x1b[D");
-    expect(tracker.remainingGraceMs("t1")).toBeNull();
-    expect(tracker.recordInput("t1", "\x15").clearedDraft).toBe(true);
-    expect(tracker.remainingGraceMs("t1")).toBe(3000);
+    // Standalone ESC followed by Enter in a later chunk is NOT treated as Alt+Enter
+    tracker.recordInput("t1", "\x1b");
+    tracker.recordInput("t1", "\r");
+    clock += 3000;
+    expect(tracker.isActivelyTyping("t1")).toBe(false);
   });
 });

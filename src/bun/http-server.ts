@@ -22,7 +22,8 @@ export interface HttpServerDeps {
   sessionStateManager: SessionStateManager;
   scrollbackCache: Map<string, { scrollback: string; cwd?: string }>;
   remoteHub: RemoteTerminalHub;
-  onTerminalInput?: (terminalId: string, data: string) => void;
+  /** Optional coordinated human-input handler (falls back to `ptyManager.write` when omitted). */
+  writeTerminalInput?: (terminalId: string, data: string) => void;
 }
 
 interface RemoteTerminalInfo {
@@ -483,8 +484,11 @@ export class TempestHttpServer {
       return;
     }
     if (parsed?.type === "input" && typeof parsed.data === "string") {
-      this.deps.onTerminalInput?.(terminalId, parsed.data);
-      this.deps.ptyManager.write(terminalId, parsed.data);
+      if (this.deps.writeTerminalInput) {
+        this.deps.writeTerminalInput(terminalId, parsed.data);
+      } else {
+        this.deps.ptyManager.write(terminalId, parsed.data);
+      }
     } else if (
       parsed?.type === "resize" &&
       typeof parsed.cols === "number" &&

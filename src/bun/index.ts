@@ -225,8 +225,8 @@ const httpServer = new TempestHttpServer({
   sessionStateManager,
   scrollbackCache,
   remoteHub,
-  onTerminalInput: (terminalId, data) => {
-    controlService.recordUserTerminalInput(terminalId, data);
+  writeTerminalInput: (terminalId, data) => {
+    controlService.handleHumanTerminalInput(terminalId, data);
   },
 });
 
@@ -1870,9 +1870,10 @@ const rpc: any = (BrowserView.defineRPC as any)({
       // --- Terminal I/O (Stream A) ---
       writeToTerminal: (msg: any) => {
         if (typeof msg?.id === "string" && typeof msg?.data === "string") {
-          controlService.recordUserTerminalInput(msg.id, msg.data);
+          controlService.handleHumanTerminalInput(msg.id, msg.data);
+        } else {
+          ptyManager.write(msg.id, msg.data);
         }
-        ptyManager.write(msg.id, msg.data);
       },
       clipboardWrite: (msg: any) => {
         const proc = Bun.spawn(["pbcopy"], { stdin: "pipe" });

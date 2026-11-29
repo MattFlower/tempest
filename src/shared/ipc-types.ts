@@ -1157,6 +1157,8 @@ export interface AgentPendingMessageView {
 
 export interface AgentInboxState {
   terminalId: string;
+  /** Monotonic per-terminal state version so stale hydration snapshots never overwrite newer pushes. */
+  version: number;
   pendingCount: number;
   userTyping: boolean;
   reason?: "typing" | "working" | "needs_input" | "held";

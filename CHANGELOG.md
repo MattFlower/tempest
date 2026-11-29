@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Fixed
+
+### Changed
+
+### Removed
+
+## [0.25.0] - 2026-11-29
+
+### Added
+
 - Agent attention & notifications so Tempest tells you when parallel coding agents need you:
   - Added a **"Done (unseen)"** state (blue dot) when an agent finishes a turn while you are not looking at its tab; persists across restarts and clears automatically once the tab is visible (including side-by-side split panes). Per-tab dots now reflect live agent state and roll up to workspace dots/toolbars in strict priority order: **Needs Input > Done (unseen) > Working > Idle**.
   - Added native macOS clickable system notifications (`UNUserNotificationCenter` via a small compiled Objective-C helper dylib loaded over `bun:ffi`, with fallback to Electrobun's `Utils.showNotification`) naming the workspace and agent for **Needs input** and **Turn finished** events; clicking a notification brings Tempest forward and focuses that workspace and tab.

@@ -28,6 +28,8 @@ describe("normalizeConfig", () => {
       },
       mcpTools: {
         showWebpage: true,
+        agentControl: false,
+        showMarkdown: "not-a-bool" as any,
       },
       httpAllowTerminalConnect: true,
       httpAllowTerminalWrite: false,
@@ -50,7 +52,7 @@ describe("normalizeConfig", () => {
       hostname: "127.0.0.1",
       token: "secret",
     });
-    expect(normalized.mcpTools).toEqual({ showWebpage: true });
+    expect(normalized.mcpTools).toEqual({ showWebpage: true, agentControl: false });
     expect(normalized.httpAllowTerminalConnect).toBe(true);
     expect(normalized.httpAllowTerminalWrite).toBe(false);
     expect(normalized.editor).toBe("nvim");

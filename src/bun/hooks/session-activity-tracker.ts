@@ -1,22 +1,77 @@
 import { ActivityState } from "../../shared/ipc-types";
 import type { HookEvent } from "../../shared/ipc-types";
 
+export interface SessionActivitySnapshot {
+  pid: number;
+  state: ActivityState | undefined;
+  lastEventType: string;
+  seq: number;
+  activated: boolean;
+  updatedAt: number;
+}
+
+export type ActivityEventListener = (
+  event: HookEvent,
+  snapshot: SessionActivitySnapshot,
+) => void;
+
 /**
- * Tracks active Claude Code and Codex sessions by PID and their activity state.
- * Provides per-PID and per-CWD aggregate queries.
+ * Tracks active Claude Code, Codex, and Antigravity sessions by PID and their
+ * activity state. Provides per-PID and per-CWD aggregate queries plus an
+ * event-driven subscription for wait/delivery coordination.
  */
 export class SessionActivityTracker {
   private sessions = new Map<number, ActivityState>();
   private sessionCWDs = new Map<number, string>();
   /** Sessions that have received user input (user_prompt). Only activated sessions can show Working. */
   private activatedSessions = new Set<number>();
+  private snapshots = new Map<number, SessionActivitySnapshot>();
+  private eventSeq = 0;
+  private listeners = new Set<ActivityEventListener>();
   private cleanupTimer?: ReturnType<typeof setInterval>;
 
+  onEvent(listener: ActivityEventListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  getCurrentSeq(): number {
+    return this.eventSeq;
+  }
+
+  getSnapshot(pid: number): SessionActivitySnapshot | undefined {
+    return this.snapshots.get(pid);
+  }
+
+  private emit(event: HookEvent, snapshot: SessionActivitySnapshot): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event, snapshot);
+      } catch (err) {
+        console.warn("[SessionActivityTracker] listener error:", err);
+      }
+    }
+  }
+
   handleEvent(event: HookEvent): void {
+    const seq = ++this.eventSeq;
+    const now = Date.now();
+
     if (event.eventType === "session_end") {
       this.sessions.delete(event.pid);
       this.sessionCWDs.delete(event.pid);
       this.activatedSessions.delete(event.pid);
+      this.snapshots.delete(event.pid);
+      this.emit(event, {
+        pid: event.pid,
+        state: undefined,
+        lastEventType: event.eventType,
+        seq,
+        activated: false,
+        updatedAt: now,
+      });
       return;
     }
     // Codex only: a tool finished or the model was called again, so any
@@ -26,21 +81,42 @@ export class SessionActivityTracker {
       if (this.sessions.get(event.pid) === ActivityState.NeedsInput) {
         this.sessions.set(event.pid, ActivityState.Working);
       }
+      const snap: SessionActivitySnapshot = {
+        pid: event.pid,
+        state: this.sessions.get(event.pid),
+        lastEventType: event.eventType,
+        seq,
+        activated: this.activatedSessions.has(event.pid),
+        updatedAt: now,
+      };
+      this.snapshots.set(event.pid, snap);
+      this.emit(event, snap);
       return;
     }
     // A user_prompt means real user input — activate the session
     if (event.eventType === "user_prompt") {
       this.activatedSessions.add(event.pid);
     }
-    this.sessions.set(event.pid, activityStateFromEvent(event.eventType));
+    const nextState = activityStateFromEvent(event.eventType);
+    this.sessions.set(event.pid, nextState);
     if (event.cwd) {
       this.sessionCWDs.set(event.pid, event.cwd);
       // When transitioning to idle, clean stale sibling PIDs immediately
       // so they don't inflate the aggregate back to Working
       if (event.eventType === "stop" || event.eventType === "idle_prompt") {
-        this.cleanStalePidsForCWD(event.cwd);
+        this.cleanStalePidsForCWD(event.cwd, event.pid);
       }
     }
+    const snap: SessionActivitySnapshot = {
+      pid: event.pid,
+      state: nextState,
+      lastEventType: event.eventType,
+      seq,
+      activated: this.activatedSessions.has(event.pid),
+      updatedAt: now,
+    };
+    this.snapshots.set(event.pid, snap);
+    this.emit(event, snap);
   }
 
   activityState(pid: number): ActivityState | undefined {
@@ -51,6 +127,7 @@ export class SessionActivityTracker {
     this.sessions.delete(pid);
     this.sessionCWDs.delete(pid);
     this.activatedSessions.delete(pid);
+    this.snapshots.delete(pid);
   }
 
   /** Returns PIDs associated with a given working directory. */
@@ -105,16 +182,17 @@ export class SessionActivityTracker {
     return result;
   }
 
-  /** Remove dead PIDs for a specific CWD. */
-  private cleanStalePidsForCWD(cwd: string): void {
+  /** Remove dead sibling PIDs for a specific CWD. */
+  private cleanStalePidsForCWD(cwd: string, excludePid?: number): void {
     for (const [pid, dir] of this.sessionCWDs) {
-      if (dir !== cwd) continue;
+      if (dir !== cwd || pid === excludePid) continue;
       try {
         process.kill(pid, 0);
       } catch {
         this.sessions.delete(pid);
         this.sessionCWDs.delete(pid);
         this.activatedSessions.delete(pid);
+        this.snapshots.delete(pid);
       }
     }
   }
@@ -133,6 +211,7 @@ export class SessionActivityTracker {
         this.sessions.delete(pid);
         this.sessionCWDs.delete(pid);
         this.activatedSessions.delete(pid);
+        this.snapshots.delete(pid);
       }
     }
   }

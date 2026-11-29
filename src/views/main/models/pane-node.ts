@@ -29,6 +29,8 @@ export interface PaneTab {
   progressValue?: number; // 0-100
   shellCwd?: string; // Current working directory (tracked via OSC 7)
   scrollbackContent?: string; // Transient: saved scrollback for restore on startup
+  /** Transient: PTY was already spawned by the Bun backend (CLI/control API); TerminalPane attaches instead of spawning. */
+  prestarted?: boolean;
   /** Transient: lets the show_mermaid_diagram MCP handler find an existing pane to reload. */
   mermaidDiagramId?: string;
   /** Transient: lets the show_webpage MCP handler find an existing pane to reload. */

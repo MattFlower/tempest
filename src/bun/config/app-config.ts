@@ -36,13 +36,16 @@ function isHttpServerConfig(value: unknown): value is HttpServerConfig {
   );
 }
 
-function isMcpToolConfig(value: unknown): value is McpToolConfig {
-  if (!isRecord(value)) return false;
-  // All fields are optional; any present field must be a boolean.
-  const keys = ["showWebpage", "showMermaidDiagram", "showMarkdown"] as const;
-  return keys.every(
-    (k) => value[k] === undefined || typeof value[k] === "boolean",
-  );
+function normalizeMcpToolConfig(value: unknown): McpToolConfig | undefined {
+  if (!isRecord(value)) return undefined;
+  const out: McpToolConfig = {};
+  const keys = ["showWebpage", "showMermaidDiagram", "showMarkdown", "agentControl"] as const;
+  for (const k of keys) {
+    if (typeof value[k] === "boolean") {
+      out[k] = value[k];
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 /** Normalize a single LanguageFormattingConfig from disk. Skips
@@ -202,8 +205,9 @@ export function normalizeConfig(raw: unknown): AppConfig {
     normalized.httpServer = raw.httpServer;
   }
 
-  if (isMcpToolConfig(raw.mcpTools)) {
-    normalized.mcpTools = raw.mcpTools;
+  const mcpTools = normalizeMcpToolConfig(raw.mcpTools);
+  if (mcpTools) {
+    normalized.mcpTools = mcpTools;
   }
 
   const kb = normalizeKeybindings(raw.keybindings);

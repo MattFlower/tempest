@@ -71,6 +71,7 @@ export function SettingsDialog() {
   const [showWebpage, setShowWebpage] = useState(true);
   const [showMermaidDiagram, setShowMermaidDiagram] = useState(true);
   const [showMarkdown, setShowMarkdown] = useState(true);
+  const [agentControl, setAgentControl] = useState(true);
 
   // LSP tab state
   const [lspDisabled, setLspDisabled] = useState(false);
@@ -121,6 +122,7 @@ export function SettingsDialog() {
       setShowWebpage(cfg.mcpTools?.showWebpage !== false);
       setShowMermaidDiagram(cfg.mcpTools?.showMermaidDiagram !== false);
       setShowMarkdown(cfg.mcpTools?.showMarkdown !== false);
+      setAgentControl(cfg.mcpTools?.agentControl !== false);
       setLspDisabled(cfg.lspDisabled ?? false);
       setSubscriptionQuotasDisabled(cfg.subscriptionQuotasDisabled ?? false);
       setPerfLoggingEnabled(cfg.performanceLogging?.enabled ?? false);
@@ -172,7 +174,7 @@ export function SettingsDialog() {
       httpDefaultPlanMode: httpPlanMode,
       httpAllowTerminalConnect,
       httpAllowTerminalWrite,
-      mcpTools: { showWebpage, showMermaidDiagram, showMarkdown },
+      mcpTools: { showWebpage, showMermaidDiagram, showMarkdown, agentControl },
       lspDisabled,
       subscriptionQuotasDisabled,
       performanceLogging: {
@@ -269,6 +271,7 @@ export function SettingsDialog() {
       (config.mcpTools?.showWebpage !== false) !== showWebpage ||
       (config.mcpTools?.showMermaidDiagram !== false) !== showMermaidDiagram ||
       (config.mcpTools?.showMarkdown !== false) !== showMarkdown ||
+      (config.mcpTools?.agentControl !== false) !== agentControl ||
       (config.lspDisabled ?? false) !== lspDisabled ||
       (config.subscriptionQuotasDisabled ?? false) !== subscriptionQuotasDisabled ||
       (config.performanceLogging?.enabled ?? false) !== perfLoggingEnabled ||
@@ -431,6 +434,8 @@ export function SettingsDialog() {
                 setShowMermaidDiagram={setShowMermaidDiagram}
                 showMarkdown={showMarkdown}
                 setShowMarkdown={setShowMarkdown}
+                agentControl={agentControl}
+                setAgentControl={setAgentControl}
               />
             )}
             {activeTab === "pi" && <AgentEnvVarsTab agent="pi" />}
@@ -1390,6 +1395,8 @@ function McpToolsTab({
   setShowMermaidDiagram,
   showMarkdown,
   setShowMarkdown,
+  agentControl,
+  setAgentControl,
 }: {
   showWebpage: boolean;
   setShowWebpage: (v: boolean) => void;
@@ -1397,12 +1404,14 @@ function McpToolsTab({
   setShowMermaidDiagram: (v: boolean) => void;
   showMarkdown: boolean;
   setShowMarkdown: (v: boolean) => void;
+  agentControl: boolean;
+  setAgentControl: (v: boolean) => void;
 }) {
   return (
     <>
       <p className="text-[11px]" style={{ color: "var(--ctp-overlay0)" }}>
-        Configure MCP tools available to Claude Code sessions.
-        Changes take effect for new sessions.
+        Configure MCP tools available to coding agent sessions (Claude, Codex, Antigravity).
+        Disabling a tool takes effect immediately; newly enabled tools appear in new sessions.
       </p>
 
       <div className="flex items-center justify-between gap-3 py-1">
@@ -1414,7 +1423,7 @@ function McpToolsTab({
             Show Webpage
           </label>
           <p className="text-[11px]" style={{ color: "var(--ctp-overlay0)" }}>
-            Allow Claude to display HTML content in a browser pane for visual discussions.
+            Allow agents to display HTML content in a browser pane for visual discussions.
           </p>
         </div>
         <ToggleSwitch value={showWebpage} onChange={setShowWebpage} />
@@ -1429,7 +1438,7 @@ function McpToolsTab({
             Show Mermaid Diagram
           </label>
           <p className="text-[11px]" style={{ color: "var(--ctp-overlay0)" }}>
-            Allow Claude to render Mermaid diagrams (flowcharts, sequence diagrams, state machines) in a browser pane.
+            Allow agents to render Mermaid diagrams (flowcharts, sequence diagrams, state machines) in a browser pane.
           </p>
         </div>
         <ToggleSwitch value={showMermaidDiagram} onChange={setShowMermaidDiagram} />
@@ -1444,10 +1453,25 @@ function McpToolsTab({
             Show Markdown
           </label>
           <p className="text-[11px]" style={{ color: "var(--ctp-overlay0)" }}>
-            Allow Claude to render Markdown (design notes, summaries, code walkthroughs) in a browser pane.
+            Allow agents to render Markdown (design notes, summaries, code walkthroughs) in a browser pane.
           </p>
         </div>
         <ToggleSwitch value={showMarkdown} onChange={setShowMarkdown} />
+      </div>
+
+      <div className="flex items-center justify-between gap-3 py-1">
+        <div className="flex flex-col gap-0.5">
+          <label
+            className="text-[11px] font-semibold"
+            style={{ color: "var(--ctp-subtext0)" }}
+          >
+            Agent Control
+          </label>
+          <p className="text-[11px]" style={{ color: "var(--ctp-overlay0)" }}>
+            Allow agents to list/create workspaces, launch sibling agents, send/reply to messages, wait for completion, and read agent output via MCP (works inside sandboxed shells).
+          </p>
+        </div>
+        <ToggleSwitch value={agentControl} onChange={setAgentControl} />
       </div>
     </>
   );

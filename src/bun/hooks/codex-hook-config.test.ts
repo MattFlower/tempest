@@ -88,6 +88,7 @@ describe("buildCodexMcpServerToml", () => {
     expect(parse(toml)).toEqual({
       url: "http://127.0.0.1:4242/mcp/abc123",
       bearer_token_env_var: "TEMPEST_MCP_TOKEN",
+      tool_timeout_sec: 360,
     });
   });
 });

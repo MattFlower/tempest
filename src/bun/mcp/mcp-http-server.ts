@@ -1,15 +1,25 @@
 // ============================================================
 // McpHttpServer — MCP Streamable HTTP transport server.
-// Runs inside Tempest's Bun process, serving MCP tools to Claude Code.
-// Each Claude session connects via a unique URL path: /mcp/{workspaceKey}
+// Runs inside Tempest's Bun process, serving preview and agent-control
+// MCP tools to Claude, Codex, and Antigravity sessions.
+// Each session connects via /mcp/{workspaceKey}/{agentId} (or legacy
+// /mcp/{workspaceKey}) authenticated with a per-session HMAC token.
 // ============================================================
 
 import { mkdir } from "node:fs/promises";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { WEBPAGE_PREVIEWS_DIR, MERMAID_DIAGRAMS_DIR, MARKDOWN_PREVIEWS_DIR } from "../config/paths";
+import type { ControlService } from "../control/control-service";
 import { buildMermaidHTML } from "./mermaid-html-builder";
 import { buildMarkdownHTML } from "../markdown/markdown-html-builder";
+import {
+  AGENT_CONTROL_MCP_INSTRUCTIONS,
+  AGENT_CONTROL_MCP_TOOLS,
+  callAgentControlMcpTool,
+  isAgentControlMcpToolName,
+  type AgentControlMcpToolName,
+} from "./mcp-agent-control-tools";
 
 const INSTRUCTIONS = `You are running inside Tempest, a developer tool with a pane-based UI. The user can see browser panes alongside their terminal.
 
@@ -26,7 +36,7 @@ Technical notes:
 - show_mermaid_diagram: pass Mermaid source only — Tempest renders it. Omit diagram_id to create; pass the returned id to update.
 - show_markdown: pass markdown source only — Tempest renders it to styled HTML. Fenced \`\`\`mermaid blocks render as diagrams. Omit markdown_id to create; pass the returned id to update.`;
 
-const SERVER_INFO = { name: "tempest-webpage", version: "0.0.1" };
+const SERVER_INFO = { name: "tempest", version: "0.0.1" };
 
 const SHOW_WEBPAGE_TOOL = {
   name: "show_webpage",
@@ -103,6 +113,21 @@ const SHOW_MARKDOWN_TOOL = {
 // Matches RFC 4122-style UUIDs (any version). Other shapes are rejected to
 // prevent path traversal via diagram_id / page_id / markdown_id.
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_AGENT_ID_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Derive a per-session MCP bearer token bound to `(workspaceKey, agentId)`
+ * via HMAC-SHA256 so one session cannot spoof another session's agentId or workspace.
+ */
+export function deriveMcpSessionToken(
+  masterSecret: string,
+  workspaceKey: string,
+  agentId?: string,
+): string {
+  return createHmac("sha256", masterSecret)
+    .update(`${workspaceKey}\0${agentId ?? ""}`)
+    .digest("hex");
+}
 
 class JsonRpcError extends Error {
   readonly code: number;
@@ -112,7 +137,18 @@ class JsonRpcError extends Error {
   }
 }
 
-export type McpToolName = "show_webpage" | "show_mermaid_diagram" | "show_markdown";
+export type McpToolName =
+  | "show_webpage"
+  | "show_mermaid_diagram"
+  | "show_markdown"
+  | AgentControlMcpToolName;
+
+function safeTokenEqual(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, "utf-8");
+  const b = Buffer.from(expected, "utf-8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
 
 export interface McpHttpServerOptions {
   /** Override the directory where show_webpage writes HTML previews. Defaults to WEBPAGE_PREVIEWS_DIR. */
@@ -128,6 +164,10 @@ export interface McpHttpServerOptions {
    * toggled a setting) take effect immediately without restarting the server.
    */
   isToolEnabled?: (name: McpToolName) => boolean;
+  /** Optional ControlService backing agent-control MCP tools. */
+  controlService?: ControlService;
+  /** Resolve an MCP workspaceKey back to the workspace's filesystem path. */
+  resolveWorkspacePath?: (workspaceKey: string) => string | undefined;
 }
 
 export class McpHttpServer {
@@ -138,12 +178,27 @@ export class McpHttpServer {
   private readonly mermaidDiagramsDir: string;
   private readonly markdownPreviewsDir: string;
   private readonly isToolEnabled: (name: McpToolName) => boolean;
+  private controlService: ControlService | null;
+  private resolveWorkspacePath: ((workspaceKey: string) => string | undefined) | null;
 
   constructor(options: McpHttpServerOptions = {}) {
     this.webpagePreviewsDir = options.webpagePreviewsDir ?? WEBPAGE_PREVIEWS_DIR;
     this.mermaidDiagramsDir = options.mermaidDiagramsDir ?? MERMAID_DIAGRAMS_DIR;
     this.markdownPreviewsDir = options.markdownPreviewsDir ?? MARKDOWN_PREVIEWS_DIR;
     this.isToolEnabled = options.isToolEnabled ?? (() => true);
+    this.controlService = options.controlService ?? null;
+    this.resolveWorkspacePath = options.resolveWorkspacePath ?? null;
+  }
+
+  /** Attach or replace the ControlService + workspace resolver backing agent-control tools. */
+  setControlService(
+    controlService: ControlService | null,
+    resolveWorkspacePath?: (workspaceKey: string) => string | undefined,
+  ): void {
+    this.controlService = controlService;
+    if (resolveWorkspacePath !== undefined) {
+      this.resolveWorkspacePath = resolveWorkspacePath;
+    }
   }
 
   /** Called when a show_webpage tool is invoked (create or update). */
@@ -169,6 +224,11 @@ export class McpHttpServer {
     return this.token;
   }
 
+  /** Return the HMAC-bound bearer token for a specific `(workspaceKey, agentId)` session. */
+  getSessionToken(workspaceKey: string, agentId?: string): string {
+    return deriveMcpSessionToken(this.token, workspaceKey, agentId);
+  }
+
   start(): void {
     const self = this;
     this.token = randomBytes(32).toString("hex");
@@ -176,24 +236,22 @@ export class McpHttpServer {
     this.server = Bun.serve({
       port: 0, // Let OS pick an available port
       hostname: "127.0.0.1",
-      async fetch(req: Request): Promise<Response> {
-        // Validate bearer token
-        const auth = req.headers.get("Authorization");
-        if (auth !== `Bearer ${self.token}`) {
-          return new Response("Unauthorized", { status: 401 });
-        }
-
+      async fetch(req: Request, server): Promise<Response> {
         const url = new URL(req.url);
         const pathParts = url.pathname.split("/").filter(Boolean);
 
-        // Expect /mcp/{workspaceKey}
-        if (pathParts.length < 2 || pathParts[0] !== "mcp") {
+        // Expect /mcp/{workspaceKey} or /mcp/{workspaceKey}/{agentId}
+        if (pathParts.length < 2 || pathParts.length > 3 || pathParts[0] !== "mcp") {
           return new Response("Not Found", { status: 404 });
         }
 
         let workspaceKey: string;
+        let agentId: string | undefined;
         try {
           workspaceKey = decodeURIComponent(pathParts[1]!);
+          if (pathParts.length === 3) {
+            agentId = decodeURIComponent(pathParts[2]!);
+          }
         } catch {
           return new Response("Bad Request", { status: 400 });
         }
@@ -201,9 +259,34 @@ export class McpHttpServer {
         if (!self.isValidWorkspaceKey(workspaceKey)) {
           return new Response("Bad Request", { status: 400 });
         }
+        if (agentId !== undefined && !SAFE_AGENT_ID_REGEX.test(agentId)) {
+          return new Response("Bad Request", { status: 400 });
+        }
+
+        // Validate bearer token in constant time:
+        // - Per-session routes (`/mcp/{workspaceKey}/{agentId}`) strictly require
+        //   the HMAC token bound to that exact `(workspaceKey, agentId)` pair so
+        //   no session can impersonate another agent.
+        // - Legacy 2-segment routes (`/mcp/{workspaceKey}`) accept either the
+        //   workspace-bound HMAC token or the master token.
+        const auth = req.headers.get("Authorization");
+        if (!auth?.startsWith("Bearer ")) {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        const providedToken = auth.slice(7);
+        const expectedSessionToken = deriveMcpSessionToken(self.token, workspaceKey, agentId);
+        const authorized =
+          safeTokenEqual(providedToken, expectedSessionToken)
+          || (agentId === undefined && safeTokenEqual(providedToken, self.token));
+        if (!authorized) {
+          return new Response("Unauthorized", { status: 401 });
+        }
 
         if (req.method === "POST") {
-          return self.handlePost(req, workspaceKey);
+          // Disable Bun's 10s default idle timeout only after auth passes so
+          // blocking wait_for_agent and slow create_workspace calls complete cleanly.
+          server.timeout(req, 0);
+          return self.handlePost(req, workspaceKey, agentId);
         }
 
         if (req.method === "GET") {
@@ -268,15 +351,19 @@ export class McpHttpServer {
     return { code: -32603, message: String(err) };
   }
 
-  private isValidWorkspaceKey(workspaceKey: string): boolean {
-    if (!workspaceKey) return false;
-    if (workspaceKey === "." || workspaceKey === "..") return false;
-    if (workspaceKey.includes("/") || workspaceKey.includes("\\")) return false;
-    if (workspaceKey.includes("\0")) return false;
+  private isValidWorkspaceKey(segment: string): boolean {
+    if (!segment) return false;
+    if (segment === "." || segment === "..") return false;
+    if (segment.includes("/") || segment.includes("\\")) return false;
+    if (segment.includes("\0")) return false;
     return true;
   }
 
-  private async handlePost(req: Request, workspaceKey: string): Promise<Response> {
+  private async handlePost(
+    req: Request,
+    workspaceKey: string,
+    agentId?: string,
+  ): Promise<Response> {
     let body: unknown;
     try {
       body = await req.json();
@@ -306,7 +393,7 @@ export class McpHttpServer {
     }
 
     try {
-      const result = await this.handleRequest(method, params, workspaceKey);
+      const result = await this.handleRequest(method, params, workspaceKey, agentId, req.signal);
       return this.jsonRpcResponse({ jsonrpc: "2.0", id, result }, 200);
     } catch (err) {
       const parsedError = this.toJsonRpcError(err);
@@ -318,37 +405,51 @@ export class McpHttpServer {
     method: string,
     params: Record<string, unknown>,
     workspaceKey: string,
+    agentId?: string,
+    signal?: AbortSignal,
   ): Promise<unknown> {
     switch (method) {
-      case "initialize":
+      case "initialize": {
+        const hasAgentControl =
+          this.controlService !== null
+          && AGENT_CONTROL_MCP_TOOLS.some((t) => this.isToolEnabled(t.name));
         return {
           protocolVersion: "2025-03-26",
           capabilities: { tools: {} },
           serverInfo: SERVER_INFO,
-          instructions: INSTRUCTIONS,
+          instructions: hasAgentControl
+            ? `${INSTRUCTIONS}\n${AGENT_CONTROL_MCP_INSTRUCTIONS}`
+            : INSTRUCTIONS,
         };
+      }
 
       case "tools/list": {
         // Filter by the caller's enabled-tools predicate so settings toggles
-        // take effect at the next tools/list call (Claude Code issues one per
-        // new session; in-flight sessions keep their cached list).
+        // take effect at the next tools/list call (sessions issue one per
+        // launch; in-flight sessions keep their cached list).
         const all: Array<[McpToolName, unknown]> = [
           ["show_webpage", SHOW_WEBPAGE_TOOL],
           ["show_mermaid_diagram", SHOW_MERMAID_DIAGRAM_TOOL],
           ["show_markdown", SHOW_MARKDOWN_TOOL],
         ];
+        if (this.controlService) {
+          for (const tool of AGENT_CONTROL_MCP_TOOLS) {
+            all.push([tool.name, tool]);
+          }
+        }
         return { tools: all.filter(([name]) => this.isToolEnabled(name)).map(([, t]) => t) };
       }
 
       case "tools/call": {
         const toolName = (params as { name?: string }).name;
-        // If a tool was disabled mid-session (Claude has it cached in its
+        // If a tool was disabled mid-session (agent has it cached in its
         // tool list), refuse cleanly so the model gets feedback instead of
         // running a side-effect the user just turned off.
         if (
           toolName === "show_webpage"
           || toolName === "show_mermaid_diagram"
           || toolName === "show_markdown"
+          || isAgentControlMcpToolName(toolName)
         ) {
           if (!this.isToolEnabled(toolName)) {
             return {
@@ -371,6 +472,21 @@ export class McpHttpServer {
         if (toolName === "show_markdown") {
           return this.handleShowMarkdown(params, workspaceKey);
         }
+        if (isAgentControlMcpToolName(toolName)) {
+          if (!this.controlService) {
+            return {
+              content: [{ type: "text", text: `Agent control is not available in this server instance.` }],
+              isError: true,
+            };
+          }
+          const rawArgs = this.normalizeParams((params as { arguments?: unknown }).arguments);
+          const workspacePath = this.resolveWorkspacePath?.(workspaceKey);
+          return callAgentControlMcpTool(this.controlService, toolName, rawArgs, {
+            workspacePath,
+            agentId,
+            signal,
+          });
+        }
         return { content: [{ type: "text", text: `Unknown tool: ${toolName}` }], isError: true };
       }
 
@@ -386,11 +502,13 @@ export class McpHttpServer {
     params: Record<string, unknown>,
     workspaceKey: string,
   ): Promise<unknown> {
-    const args = (params as { arguments?: Record<string, unknown> }).arguments as {
-      html: string;
-      title: string;
-      page_id?: string;
-    };
+    const args = this.normalizeParams((params as { arguments?: unknown }).arguments);
+    if (typeof args.html !== "string" || typeof args.title !== "string") {
+      return {
+        content: [{ type: "text", text: "show_webpage requires string arguments 'html' and 'title'." }],
+        isError: true,
+      };
+    }
 
     // Only accept a caller-supplied page_id if it matches UUID shape.
     // Anything else (missing, wrong shape, path-traversal attempt) → mint a
@@ -429,11 +547,13 @@ export class McpHttpServer {
     params: Record<string, unknown>,
     workspaceKey: string,
   ): Promise<unknown> {
-    const args = (params as { arguments?: Record<string, unknown> }).arguments as {
-      diagram: string;
-      title: string;
-      diagram_id?: string;
-    };
+    const args = this.normalizeParams((params as { arguments?: unknown }).arguments);
+    if (typeof args.diagram !== "string" || typeof args.title !== "string") {
+      return {
+        content: [{ type: "text", text: "show_mermaid_diagram requires string arguments 'diagram' and 'title'." }],
+        isError: true,
+      };
+    }
 
     // Only accept a caller-supplied diagram_id if it matches UUID shape.
     // Anything else (missing, wrong shape, path-traversal attempt) → mint a
@@ -473,11 +593,13 @@ export class McpHttpServer {
     params: Record<string, unknown>,
     workspaceKey: string,
   ): Promise<unknown> {
-    const args = (params as { arguments?: Record<string, unknown> }).arguments as {
-      markdown: string;
-      title: string;
-      markdown_id?: string;
-    };
+    const args = this.normalizeParams((params as { arguments?: unknown }).arguments);
+    if (typeof args.markdown !== "string" || typeof args.title !== "string") {
+      return {
+        content: [{ type: "text", text: "show_markdown requires string arguments 'markdown' and 'title'." }],
+        isError: true,
+      };
+    }
 
     // Same UUID-validated id → filename strategy as the sibling tools: a
     // caller-supplied markdown_id must match UUID shape, otherwise we mint

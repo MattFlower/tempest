@@ -7,61 +7,39 @@ import { Electroview } from "electrobun/view";
 import type { BunMessages, WebviewMessages } from "../../../shared/rpc-schema";
 import type { HistoryProviderId } from "../../../shared/ipc-types";
 import { getAllTerminalInstances } from "./terminal-registry";
+import {
+  TerminalOutputSequencer,
+  type TerminalOutputHandler,
+} from "./terminal-output-sequencer";
 
-// Sequence-ordered output buffer for terminal output.
-// Electrobun's async encrypted WebSocket can deliver RPC messages
-// out of order. We buffer and replay in sequence.
-const nextExpectedSeq = new Map<string, number>();
-const pendingOutputs = new Map<string, Map<number, string>>();
-
-type TerminalOutputHandler = (id: string, data: string) => void;
-let terminalOutputHandler: TerminalOutputHandler | null = null;
+const terminalSequencer = new TerminalOutputSequencer();
 
 export function onTerminalOutput(handler: TerminalOutputHandler) {
-  terminalOutputHandler = handler;
+  terminalSequencer.setHandler(handler);
 }
 
-// If a sequence number is missed (e.g. message lost while app was backgrounded),
-// waiting forever would deadlock all output for that terminal. After this many
-// out-of-order messages queue up, skip ahead to unblock.
-const SEQ_GAP_THRESHOLD = 10;
+export function holdTerminalOutput(id: string) {
+  terminalSequencer.hold(id);
+}
+
+export function isTerminalOutputHeld(id: string): boolean {
+  return terminalSequencer.isHeld(id);
+}
+
+export function releaseTerminalOutput(id: string, replayUpToSeq: number) {
+  terminalSequencer.release(id, replayUpToSeq);
+}
+
+export function cancelTerminalOutputHold(id: string) {
+  terminalSequencer.cancelHold(id);
+}
+
+export function clearTerminalOutputState(id: string) {
+  terminalSequencer.clear(id);
+}
 
 function processTerminalOutput(id: string, data: string, seq: number) {
-  const expected = nextExpectedSeq.get(id) ?? 1;
-
-  if (seq === expected) {
-    terminalOutputHandler?.(id, data);
-    nextExpectedSeq.set(id, seq + 1);
-
-    const pending = pendingOutputs.get(id);
-    if (pending) {
-      let next = seq + 1;
-      while (pending.has(next)) {
-        terminalOutputHandler?.(id, pending.get(next)!);
-        pending.delete(next);
-        next++;
-      }
-      nextExpectedSeq.set(id, next);
-    }
-  } else if (seq > expected) {
-    if (!pendingOutputs.has(id)) pendingOutputs.set(id, new Map());
-    const pending = pendingOutputs.get(id)!;
-    pending.set(seq, data);
-
-    // If too many messages are buffered, a sequence number was likely lost.
-    // Flush everything we have in order starting from the lowest buffered seq.
-    if (pending.size >= SEQ_GAP_THRESHOLD) {
-      console.warn(`[rpc] Terminal ${id}: seq gap detected (expected ${expected}, have ${pending.size} buffered). Flushing.`);
-      const sorted = Array.from(pending.keys()).sort((a, b) => a - b);
-      for (const s of sorted) {
-        terminalOutputHandler?.(id, pending.get(s)!);
-      }
-      pending.clear();
-      if (sorted.length > 0) {
-        nextExpectedSeq.set(id, sorted[sorted.length - 1]! + 1);
-      }
-    }
-  }
+  terminalSequencer.process(id, data, seq);
 }
 
 // Message handlers for messages FROM Bun
@@ -353,6 +331,18 @@ const rpc = (Electroview.defineRPC as any)({
         }
         return { entries };
       },
+      readTerminalOutput: (params: { terminalId: string; lines: number; raw?: boolean }) => {
+        const instance = getAllTerminalInstances().get(params.terminalId);
+        if (!instance) {
+          return { ok: false, error: "Terminal not mounted in webview" };
+        }
+        try {
+          const { lines, text } = instance.readLastLines(params.lines, !!params.raw);
+          return { ok: true, lines, text };
+        } catch (err) {
+          return { ok: false, error: String(err) };
+        }
+      },
     },
     messages: {
       terminalOutput: ({
@@ -482,6 +472,58 @@ const rpc = (Electroview.defineRPC as any)({
       selectWorkspace: (msg: any) => {
         import("./store").then(({ useStore }) => {
           useStore.getState().selectWorkspace(msg.workspacePath);
+        });
+      },
+      openTerminalTab: (msg: WebviewMessages["openTerminalTab"]) => {
+        Promise.all([
+          import("./store"),
+          import("../models/pane-node"),
+        ]).then(([{ useStore }, paneNode]) => {
+          const store = useStore.getState();
+          const { workspacePath, tab: tabSpec, focus } = msg;
+
+          const newTab = paneNode.createTab(tabSpec.kind, tabSpec.label, {
+            id: tabSpec.id,
+            terminalId: tabSpec.terminalId,
+            prestarted: tabSpec.prestarted,
+          });
+
+          const existingTree = store.paneTrees[workspacePath];
+          let newTree: any;
+          let targetPaneId: string;
+
+          if (existingTree) {
+            const panes = paneNode.allPanes(existingTree);
+            const cachedFocus = store.focusedPaneIds[workspacePath] ?? store.focusedPaneId;
+            const chosenPane =
+              (cachedFocus && panes.find((p: any) => p.id === cachedFocus)) || panes[0];
+            if (chosenPane) {
+              targetPaneId = chosenPane.id;
+              newTree = paneNode.updatingPane(existingTree, targetPaneId, (pane: any) => ({
+                ...pane,
+                tabs: [...pane.tabs, newTab],
+                selectedTabId: focus ? newTab.id : (pane.selectedTabId ?? newTab.id),
+              }));
+            } else {
+              const pane = paneNode.createPane(newTab);
+              targetPaneId = pane.id;
+              newTree = paneNode.createLeaf(pane);
+            }
+          } else {
+            const pane = paneNode.createPane(newTab);
+            targetPaneId = pane.id;
+            newTree = paneNode.createLeaf(pane);
+          }
+
+          store.setPaneTree(workspacePath, newTree);
+          if (focus) {
+            if (store.selectedWorkspacePath !== workspacePath) {
+              store.selectWorkspace(workspacePath);
+            }
+            store.setFocusedPaneId(targetPaneId);
+          }
+
+          api.notifyPaneTreeChanged(workspacePath, paneNode.toNodeState(newTree));
         });
       },
       showWebpage: (msg: any) => {
@@ -632,7 +674,18 @@ export const api = {
     env?: Record<string, string>;
     cols: number;
     rows: number;
+    workspacePath?: string;
+    kind?: string;
   }) => rpcRequest.createTerminal(params),
+
+  attachTerminal: (params: { id: string; cols: number; rows: number }): Promise<{
+    success: boolean;
+    replayBase64?: string;
+    seq?: number;
+    exited?: boolean;
+    exitCode?: number;
+    error?: string;
+  }> => rpcRequest.attachTerminal(params),
 
   resizeTerminal: (params: { id: string; cols: number; rows: number }) =>
     rpcRequest.resizeTerminal(params),
@@ -655,6 +708,7 @@ export const api = {
     withHooks: boolean;
     withChannel?: boolean;
     withMcp?: boolean;
+    terminalId?: string;
     workspaceName?: string;
     planMode?: boolean;
   }) => rpcRequest.buildClaudeCommand(params),
@@ -669,6 +723,7 @@ export const api = {
     resume?: boolean;
     withHooks?: boolean;
     withMcp?: boolean;
+    terminalId?: string;
   }) =>
     rpcRequest.buildCodexCommand(params),
   buildAntigravityCommand: (params: {
@@ -677,6 +732,7 @@ export const api = {
     resume?: boolean;
     withHooks?: boolean;
     withMcp?: boolean;
+    terminalId?: string;
   }) =>
     rpcRequest.buildAntigravityCommand(params),
   buildEditorCommand: (filePath: string, lineNumber?: number) =>

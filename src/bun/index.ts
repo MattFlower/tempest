@@ -20,8 +20,10 @@ import { ScrollbackStore } from "./scrollback-store";
 import { workspacePathForHookCwd } from "./hooks/hook-cwd";
 import { HookEventListener } from "./hooks/hook-event-listener";
 import { HookSettingsBuilder } from "./hooks/hook-settings-builder";
+import { cleanupStaleAntigravityInjectionDirs } from "./hooks/antigravity-hook-config";
 import { SessionActivityTracker } from "./hooks/session-activity-tracker";
 import { McpHttpServer } from "./mcp/mcp-http-server";
+import { isAgentControlMcpToolName } from "./mcp/mcp-agent-control-tools";
 
 import { lookupSessionID, findSessionIDs, lookupPlanPath } from "./session-id-lookup";
 import { CodexSessionWatcher } from "./codex-session-watcher";
@@ -30,6 +32,9 @@ import { runMigration } from "./config/migrate";
 import { PathResolver } from "./config/path-resolver";
 import { TempestHttpServer, generateToken, consumePendingData } from "./http-server";
 import { RemoteTerminalHub } from "./remote-terminal-hub";
+import { ControlService } from "./control/control-service";
+import { ControlHttpServer } from "./control/control-server";
+import { installCliShim } from "./control/cli-shim";
 import { perfTrace } from "./perf-trace";
 import { getUsageData } from "./usage/usage-service";
 import { getSubscriptionUsage } from "./usage/subscription-service";
@@ -151,11 +156,15 @@ const mcpServer = new McpHttpServer({
     if (name === "show_webpage") return tools.showWebpage !== false;
     if (name === "show_mermaid_diagram") return tools.showMermaidDiagram !== false;
     if (name === "show_markdown") return tools.showMarkdown !== false;
+    if (isAgentControlMcpToolName(name)) return tools.agentControl !== false;
     return true;
   },
 });
 HookSettingsBuilder.cleanupStaleSettingsFiles().catch((err) =>
   console.error("[main] Settings cleanup failed:", err),
+);
+cleanupStaleAntigravityInjectionDirs().catch((err) =>
+  console.error("[main] Antigravity injection dir cleanup failed:", err),
 );
 const activityTracker = new SessionActivityTracker();
 /** Last Antigravity conversation id sent to the webview, per terminal. */
@@ -216,7 +225,51 @@ const httpServer = new TempestHttpServer({
   sessionStateManager,
   scrollbackCache,
   remoteHub,
+  onTerminalInput: (terminalId, data) => {
+    controlService.recordUserTerminalInput(terminalId, data);
+  },
 });
+
+// --- Local-only Agent Control API + CLI shim ---
+try {
+  const shim = installCliShim();
+  ptyManager.setExtraPathDir(shim.binDir);
+  console.log(`[control] Installed tempest CLI shim at ${shim.shimPath}`);
+} catch (err) {
+  console.error("[control] Failed to install CLI shim:", err);
+}
+
+let controlInfoPath: string | null = null;
+const controlService = new ControlService({
+  workspaceManager,
+  sessionManager,
+  ptyManager,
+  sessionStateManager,
+  activityTracker,
+  scrollbackCache,
+  getMcpConnection: () =>
+    mcpServer.getPort() > 0 && mcpServer.getToken()
+      ? { port: mcpServer.getPort(), token: mcpServer.getToken() }
+      : null,
+  openTerminalTab: (payload) => {
+    try {
+      win.webview.rpc.send.openTerminalTab(payload);
+    } catch { /* webview not ready yet */ }
+  },
+  readWebviewTerminalOutput: async (params) => {
+    try {
+      return await (win.webview.rpc as any).request.readTerminalOutput(params);
+    } catch {
+      return null;
+    }
+  },
+  getControlInfoPath: () => controlInfoPath,
+});
+const controlServer = new ControlHttpServer(controlService);
+controlInfoPath = controlServer.getInfoFilePath();
+ptyManager.setDefaultEnvProvider(() => ({
+  TEMPEST_CONTROL_INFO: controlServer.getInfoFilePath(),
+}));
 
 // --- Stream E: listFiles ---
 const IGNORE_DIRS = new Set([
@@ -659,12 +712,58 @@ const rpc: any = (BrowserView.defineRPC as any)({
   handlers: {
     requests: {
       // --- Terminal (Stream A) ---
-      createTerminal: (params: any) => ptyManager.create(params),
+      createTerminal: (params: any) => {
+        const contextEnv = controlService.buildPtyContextEnv({
+          terminalId: params.id,
+          cwd: params.cwd,
+          workspacePath: params.workspacePath,
+          kind: params.kind,
+        });
+        const res = ptyManager.create({
+          ...params,
+          env: { ...contextEnv, ...params.env },
+        });
+        if (res.success) {
+          controlService.registerUiTerminal({
+            id: params.id,
+            kind: params.kind,
+            workspacePath: params.workspacePath,
+            cwd: params.cwd,
+          });
+        }
+        return res;
+      },
+      attachTerminal: (params: any) => {
+        if (ptyManager.isRunning(params.id)) {
+          ptyManager.resize(params.id, params.cols, params.rows);
+          const buffered = ptyManager.getBufferedOutput(params.id);
+          return {
+            success: true,
+            replayBase64: buffered ? Buffer.from(buffered.data).toString("base64") : "",
+            seq: buffered?.seq ?? 0,
+            exited: false,
+          };
+        }
+        const buffered = ptyManager.getBufferedOutput(params.id);
+        const exitCode = ptyManager.getExitCode(params.id);
+        if (buffered || exitCode !== undefined) {
+          return {
+            success: true,
+            replayBase64: buffered ? Buffer.from(buffered.data).toString("base64") : "",
+            seq: buffered?.seq ?? 0,
+            exited: true,
+            exitCode: exitCode ?? -1,
+          };
+        }
+        return { success: false, error: `Terminal ${params.id} is not running` };
+      },
       resizeTerminal: (params: any) => {
         ptyManager.resize(params.id, params.cols, params.rows);
       },
       killTerminal: (params: any) => {
         ptyManager.kill(params.id);
+        controlService.handleTerminalClosed(params.id);
+        void sessionManager.cleanupSessionArtifacts(params.id);
       },
       // --- Session ID Lookup (PID → Claude session) ---
       lookupTerminalSessionId: async (params: any) => {
@@ -693,23 +792,55 @@ const rpc: any = (BrowserView.defineRPC as any)({
         return { planPath };
       },
 
-      buildClaudeCommand: (params: any) => sessionManager.buildClaudeCommand({
-        ...params,
-        mcpPort: mcpServer.getPort(),
-        mcpToken: mcpServer.getToken(),
-      }),
+      buildClaudeCommand: async (params: any) => {
+        const res = await sessionManager.buildClaudeCommand({
+          ...params,
+          mcpPort: mcpServer.getPort(),
+          mcpToken: mcpServer.getToken(),
+        });
+        if (params.workspacePath && res.hooksActive !== undefined) {
+          controlService.recordPendingHookStatus(
+            params.workspacePath,
+            "claude",
+            res.hooksActive,
+          );
+        }
+        return res;
+      },
       buildShellCommand: (params: any) => sessionManager.buildShellCommand(params),
       buildPiCommand: (params: any) => sessionManager.buildPiCommand(params),
-      buildCodexCommand: (params: any) => sessionManager.buildCodexCommand({
-        ...params,
-        mcpPort: mcpServer.getPort(),
-        mcpToken: mcpServer.getToken(),
-      }),
-      buildAntigravityCommand: (params: any) => sessionManager.buildAntigravityCommand({
-        ...params,
-        mcpPort: mcpServer.getPort(),
-        mcpToken: mcpServer.getToken(),
-      }),
+      buildCodexCommand: async (params: any) => {
+        const res = await sessionManager.buildCodexCommand({
+          ...params,
+          mcpPort: mcpServer.getPort(),
+          mcpToken: mcpServer.getToken(),
+        });
+        if (params.workspacePath && res.hooksActive !== undefined) {
+          controlService.recordPendingHookStatus(
+            params.workspacePath,
+            "codex",
+            res.hooksActive,
+            res.hooksDisabledReason,
+          );
+        }
+        return { command: res.command };
+      },
+      buildAntigravityCommand: async (params: any) => {
+        const res = await sessionManager.buildAntigravityCommand({
+          ...params,
+          mcpPort: mcpServer.getPort(),
+          mcpToken: mcpServer.getToken(),
+        });
+        if (params.workspacePath && res.hooksActive !== undefined) {
+          controlService.recordPendingHookStatus(
+            params.workspacePath,
+            "antigravity",
+            res.hooksActive,
+            res.hooksDisabledReason,
+          );
+        }
+        return { command: res.command };
+      },
       buildEditorCommand: async (params: any) => {
         const config = await loadConfig();
         const editor = config.editor ?? "nvim";
@@ -1725,6 +1856,9 @@ const rpc: any = (BrowserView.defineRPC as any)({
     messages: {
       // --- Terminal I/O (Stream A) ---
       writeToTerminal: (msg: any) => {
+        if (typeof msg?.id === "string" && typeof msg?.data === "string") {
+          controlService.recordUserTerminalInput(msg.id, msg.data);
+        }
         ptyManager.write(msg.id, msg.data);
       },
       clipboardWrite: (msg: any) => {
@@ -1828,6 +1962,8 @@ ptyManager.onOutput((id, data, seq) => {
 
 ptyManager.onExit((id, exitCode) => {
   antigravityConversationByTerminal.delete(id);
+  controlService.handleTerminalExit(id, exitCode);
+  void sessionManager.cleanupSessionArtifacts(id);
   try {
     win.webview.rpc.send.terminalExit({ id, exitCode });
     webviewSendReady = true;
@@ -2133,19 +2269,27 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
     console.error("[main] HookEventListener start failed:", err);
   }
 
-  // Start MCP HTTP server for the show_webpage tool
+  // Start MCP HTTP server for preview + agent-control tools
   try {
-    const resolveWorkspacePath = (workspaceKey: string): string => {
+    const findWorkspaceByKey = (workspaceKey: string) => {
       const all = workspaceManager.getAllWorkspaces();
-      const ws = all.find(
+      return all.find(
         (w) =>
           w.id === workspaceKey
           || w.name === workspaceKey
           || w.path.endsWith(`/${workspaceKey}`),
       );
-      return ws?.path ?? workspaceKey;
     };
+    const resolveWorkspacePath = (workspaceKey: string): string =>
+      findWorkspaceByKey(workspaceKey)?.path ?? workspaceKey;
 
+    mcpServer.setControlService(
+      controlService,
+      // Strict workspace-id match for agent control (never fall back to ambiguous name/suffix);
+      // if a workspace was renamed, mcp-agent-control-tools falls back via caller agentId.
+      (workspaceKey) =>
+        workspaceManager.getAllWorkspaces().find((w) => w.id === workspaceKey)?.path,
+    );
     mcpServer.onShowWebpage = (workspaceKey, title, filePath, pageId) => {
       const workspacePath = resolveWorkspacePath(workspaceKey);
       try {
@@ -2167,6 +2311,17 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
     mcpServer.start();
   } catch (err) {
     console.error("[main] McpHttpServer start failed:", err);
+  }
+
+  // Start local-only Control API Unix socket server (independent of Tempest Remote)
+  try {
+    controlServer.start();
+    controlInfoPath = controlServer.getInfoFilePath();
+    ptyManager.setDefaultEnvProvider(() => ({
+      TEMPEST_CONTROL_INFO: controlServer.getInfoFilePath(),
+    }));
+  } catch (err) {
+    console.error("[main] ControlHttpServer start failed:", err);
   }
 
   activityTracker.startCleanupTimer();
@@ -2268,6 +2423,8 @@ async function shutdown() {
     unwatchAllDirectoryTrees();
     prMonitor.shutdown();
     httpServer.stop();
+    controlServer.stop();
+    controlService.dispose();
     mcpServer.stop();
   })();
 

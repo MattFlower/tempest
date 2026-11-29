@@ -150,6 +150,17 @@ export interface McpToolConfig {
   showWebpage?: boolean;
   showMermaidDiagram?: boolean;
   showMarkdown?: boolean;
+  agentControl?: boolean;
+}
+
+/** True when at least one Tempest MCP tool is enabled (undefined fields default to enabled). */
+export function isMcpEnabled(mcpTools?: McpToolConfig): boolean {
+  return (
+    mcpTools?.showWebpage !== false
+    || mcpTools?.showMermaidDiagram !== false
+    || mcpTools?.showMarkdown !== false
+    || mcpTools?.agentControl !== false
+  );
 }
 
 /** Per-language overrides for the formatter system. Any field left

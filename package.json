@@ -6,8 +6,9 @@
   "private": true,
   "scripts": {
     "build:css": "bun x @tailwindcss/cli -i src/views/main/styles/tailwind-input.css -o src/views/main/styles/tailwind.css",
-    "dev": "bun run build:css && bun x electrobun dev",
-    "build:release": "bun run build:css && bun x electrobun build --env=stable",
+    "build:cli": "bun build src/cli/index.ts --target=bun --outfile=src/cli/dist/tempest-cli.js",
+    "dev": "bun run build:css && bun run build:cli && bun x electrobun dev",
+    "build:release": "bun run build:css && bun run build:cli && bun x electrobun build --env=stable",
     "test": "bun test",
     "typecheck": "bun x electrobun sync && tsc --noEmit"
   },

@@ -187,3 +187,41 @@ describe("normalizeConfig — subscription quotas", () => {
     ).toBeUndefined();
   });
 });
+
+describe("normalizeConfig — notifications", () => {
+  it("preserves well-formed notification settings and deduplicates muted workspaces", () => {
+    const normalized = normalizeConfig({
+      notifications: {
+        silenced: true,
+        notifyOnNeedsInput: true,
+        notifyOnTurnFinished: false,
+        playSound: true,
+        soundName: "Pop",
+        showDockBadge: false,
+        mutedWorkspacePaths: ["/ws/a", "/ws/b", "/ws/a", 123, ""],
+      },
+    });
+
+    expect(normalized.notifications).toEqual({
+      silenced: true,
+      notifyOnNeedsInput: true,
+      notifyOnTurnFinished: false,
+      playSound: true,
+      soundName: "Pop",
+      showDockBadge: false,
+      mutedWorkspacePaths: ["/ws/a", "/ws/b"],
+    });
+  });
+
+  it("drops malformed notification fields and returns undefined when empty", () => {
+    const normalized = normalizeConfig({
+      notifications: {
+        silenced: "yes",
+        playSound: 1,
+        soundName: "   ",
+        mutedWorkspacePaths: "not-an-array",
+      },
+    });
+    expect(normalized.notifications).toBeUndefined();
+  });
+});

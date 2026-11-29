@@ -24,6 +24,7 @@ export class TerminalInstance {
   private _promptMarks: { promptLine: number; exitCode: number | undefined; commandLine?: string }[] = [];
   private _lastNavLine: number = -1; // line we last navigated to, -1 = at bottom
   onCwdChange: ((cwd: string) => void) | null = null;
+  onOscNotification: ((title: string, body?: string) => void) | null = null;
 
   constructor(
     readonly id: string,
@@ -227,7 +228,12 @@ export class TerminalInstance {
       // ProgressAddon handles "9;4" (progress); we handle the rest as notifications.
       this.terminal.parser.registerOscHandler(9, (data) => {
         if (data.startsWith("4")) return false; // let ProgressAddon handle it
-        api.showNotification(data || "Terminal notification");
+        const title = data || "Terminal notification";
+        if (this.onOscNotification) {
+          this.onOscNotification(title);
+        } else {
+          api.showNotification(title);
+        }
         return true;
       });
 
@@ -241,9 +247,17 @@ export class TerminalInstance {
         const meta = data.slice(0, semi);
         const isBody = meta.includes("p=body");
         if (isBody) {
-          api.showNotification("Terminal", text);
+          if (this.onOscNotification) {
+            this.onOscNotification("Terminal", text);
+          } else {
+            api.showNotification("Terminal", text);
+          }
         } else {
-          api.showNotification(text);
+          if (this.onOscNotification) {
+            this.onOscNotification(text);
+          } else {
+            api.showNotification(text);
+          }
         }
         return true;
       });

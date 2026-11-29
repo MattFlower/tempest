@@ -10,6 +10,7 @@ import { RepoSettingsDialog } from "./RepoSettingsDialog";
 import { RenameWorkspaceDialog } from "./RenameWorkspaceDialog";
 import { CloneRepoDialog } from "./CloneRepoDialog";
 import { FileTreeView } from "./FileTreeView";
+import { AttentionView } from "./AttentionView";
 
 export function Sidebar() {
   const repos = useStore((s) => s.repos);
@@ -141,6 +142,8 @@ export function Sidebar() {
 
       {activeSidebarView === "files" ? (
         <FileTreeView />
+      ) : activeSidebarView === "attention" ? (
+        <AttentionView />
       ) : (
         <>
           <div className="flex-1 overflow-y-auto overflow-x-hidden py-1 select-none">

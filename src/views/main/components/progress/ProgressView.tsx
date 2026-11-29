@@ -2,6 +2,8 @@ import { useState, useEffect, useCallback } from "react";
 import { WorkspaceStage } from "../../../../shared/ipc-types";
 import type { WorkspaceProgressInfo } from "../../../../shared/ipc-types";
 import { api } from "../../state/rpc-client";
+import { useStore } from "../../state/store";
+import { goToNextWaitingAgent } from "../../state/actions";
 import { ProgressStageSection } from "./ProgressStageSection";
 
 const STAGE_ORDER: WorkspaceStage[] = [
@@ -28,6 +30,35 @@ export function ProgressView() {
     new Set(),
   );
   const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
+  const attentionByTerminalId = useStore((s) => s.attentionByTerminalId);
+  const mutedWorkspacePaths = useStore(
+    (s) => s.config?.notifications?.mutedWorkspacePaths,
+  );
+  const mutedSet = mutedWorkspacePaths?.length
+    ? new Set(mutedWorkspacePaths)
+    : null;
+  const waitingCounts = Object.values(attentionByTerminalId).reduce(
+    (acc, rec) => {
+      if (mutedSet && rec.workspacePath && mutedSet.has(rec.workspacePath)) {
+        return acc;
+      }
+      if (rec.state === "needs_input") acc.needsInput++;
+      else if (rec.state === "done_unseen") acc.doneUnseen++;
+      return acc;
+    },
+    { needsInput: 0, doneUnseen: 0 },
+  );
+  const waitingTotal = waitingCounts.needsInput + waitingCounts.doneUnseen;
+
+  const openAttentionList = useCallback(() => {
+    const s = useStore.getState();
+    s.setProgressViewActive(false);
+    if (waitingTotal > 1) {
+      s.setActiveSidebarView("attention");
+      if (!s.sidebarVisible) s.toggleSidebar();
+    }
+    goToNextWaitingAgent();
+  }, [waitingTotal]);
 
   const refresh = useCallback(async (forceRefresh = false) => {
     try {
@@ -101,8 +132,38 @@ export function ProgressView() {
       style={{ backgroundColor: "var(--ctp-base)" }}
     >
       <div className="flex-1 overflow-y-auto px-6 py-4">
-        {/* Refresh button — top right */}
-        <div className="flex justify-end mb-2">
+        {/* Top actions bar — waiting agents link on left, refresh button on right */}
+        <div className="flex items-center justify-between mb-2">
+          <div>
+            {waitingTotal > 0 && (
+              <button
+                type="button"
+                onClick={openAttentionList}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors hover:opacity-90"
+                style={{
+                  backgroundColor:
+                    waitingCounts.needsInput > 0
+                      ? "color-mix(in srgb, var(--ctp-red) 15%, transparent)"
+                      : "color-mix(in srgb, var(--ctp-blue) 15%, transparent)",
+                  color:
+                    waitingCounts.needsInput > 0
+                      ? "var(--ctp-red)"
+                      : "var(--ctp-blue)",
+                }}
+              >
+                <span
+                  className="inline-block w-1.5 h-1.5 rounded-full"
+                  style={{
+                    backgroundColor:
+                      waitingCounts.needsInput > 0
+                        ? "var(--ctp-red)"
+                        : "var(--ctp-blue)",
+                  }}
+                />
+                {waitingTotal} {waitingTotal === 1 ? "agent" : "agents"} waiting →
+              </button>
+            )}
+          </div>
           <button
             onClick={manualRefresh}
             disabled={refreshing}

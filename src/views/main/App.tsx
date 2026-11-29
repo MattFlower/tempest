@@ -15,8 +15,14 @@ import { SettingsDialog } from "./components/settings/SettingsDialog";
 import { Footer } from "./components/footer/Footer";
 import { RunPane } from "./components/runpane/RunPane";
 import { api } from "./state/rpc-client";
-import { fromNodeState } from "./models/pane-node";
+import { fromNodeState, toNodeState } from "./models/pane-node";
 import type { ActivityState, AppConfig } from "../../shared/ipc-types";
+import type { AttentionSnapshot } from "../../shared/attention-types";
+import {
+  collectRestoredUnseenEntries,
+  collectTerminalMetadata,
+  computeVisibleTerminalIds,
+} from "./state/attention-helpers";
 import { applyTheme } from "./state/theme";
 import { mountDevTools } from "./state/devtools";
 import { installKeybindingDispatcher, subscribePendingChord } from "./keybindings/dispatcher";
@@ -64,6 +70,9 @@ export function App() {
         store.setWorkspaceActivity(path, state);
       }
     }).catch(() => { /* activity tracker not ready yet */ });
+    api.getAttentionState().then((snapshot: AttentionSnapshot) => {
+      useStore.getState().setAttentionSnapshot(snapshot);
+    }).catch(() => { /* attention manager not ready yet */ });
   }, []);
 
   // All workspace paths to render: selected + any with existing trees
@@ -101,6 +110,37 @@ export function App() {
       if (state.fileTree) {
         store.hydrateFileTree(state.fileTree);
       }
+
+      // 1. Sync freshly assigned terminalIds back into SessionStateManager first
+      //    (while sessionStateRestored is still false, so saved unseenDone flags
+      //    from toNodeState are preserved and selectedWorkspacePath is untouched).
+      const restoredState = useStore.getState();
+      for (const [wsPath, tree] of Object.entries(restoredState.paneTrees)) {
+        api.notifyPaneTreeChanged(wsPath, toNodeState(tree), false, true);
+      }
+      const restoredMetadata = collectTerminalMetadata(restoredState.paneTrees);
+      if (restoredMetadata.length > 0) {
+        api.syncTerminalMetadata(restoredMetadata);
+      }
+      // 2. Report visible terminals right after restore; native BrowserWindow
+      //    focus/blur + NSApplication.isActive is the single source of truth
+      //    for window focus on the backend.
+      const visibleAfterRestore = computeVisibleTerminalIds({
+        selectedWorkspacePath: restoredState.selectedWorkspacePath,
+        paneTrees: restoredState.paneTrees,
+        workspaceViewMode: restoredState.workspaceViewMode,
+        maximizedPaneId: restoredState.maximizedPaneId,
+        progressViewActive: restoredState.progressViewActive,
+        scheduledWorkViewActive: restoredState.scheduledWorkViewActive,
+      });
+      api.attentionVisibilityChanged({
+        windowFocused: restoredState.windowFocused,
+        visibleTerminalIds: visibleAfterRestore,
+      });
+      // 3. Restore persisted unseenDone markers and signal restore complete
+      //    (always sent, even when empty, to unlock backend unseen persistence).
+      const restoredUnseen = collectRestoredUnseenEntries(restoredState.paneTrees);
+      api.restoreUnseenTerminals(restoredUnseen);
 
       console.log(
         "[App] Session restored:",
@@ -147,6 +187,67 @@ export function App() {
     return () => {
       unsub();
       if (timer) clearTimeout(timer);
+    };
+  }, []);
+
+  // Track which terminal tabs are visibly on screen so the backend
+  // AttentionManager knows accurately when the user is "looking at" an agent
+  // tab (including multiple tabs in split panes). Native BrowserWindow
+  // focus/blur owns `windowFocused` (DOM blur fires when clicking into an
+  // <electrobun-webview> browser pane even while Tempest remains focused).
+  useEffect(() => {
+    let lastVisibilityKey = "";
+    const pushVisibility = () => {
+      const s = useStore.getState();
+      const visibleIds = computeVisibleTerminalIds({
+        selectedWorkspacePath: s.selectedWorkspacePath,
+        paneTrees: s.paneTrees,
+        workspaceViewMode: s.workspaceViewMode,
+        maximizedPaneId: s.maximizedPaneId,
+        progressViewActive: s.progressViewActive,
+        scheduledWorkViewActive: s.scheduledWorkViewActive,
+      });
+      const key = visibleIds.join(",");
+      if (key === lastVisibilityKey) return;
+      lastVisibilityKey = key;
+      api.attentionVisibilityChanged({
+        windowFocused: s.windowFocused,
+        visibleTerminalIds: visibleIds,
+      });
+    };
+
+    let metaTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleMetadataSync = () => {
+      if (metaTimer) clearTimeout(metaTimer);
+      metaTimer = setTimeout(() => {
+        metaTimer = null;
+        const entries = collectTerminalMetadata(useStore.getState().paneTrees);
+        if (entries.length > 0) {
+          api.syncTerminalMetadata(entries);
+        }
+      }, 150);
+    };
+
+    pushVisibility();
+    const unsub = useStore.subscribe((s, prev) => {
+      if (
+        s.selectedWorkspacePath !== prev.selectedWorkspacePath ||
+        s.paneTrees !== prev.paneTrees ||
+        s.workspaceViewMode !== prev.workspaceViewMode ||
+        s.maximizedPaneId !== prev.maximizedPaneId ||
+        s.progressViewActive !== prev.progressViewActive ||
+        s.scheduledWorkViewActive !== prev.scheduledWorkViewActive
+      ) {
+        pushVisibility();
+      }
+      if (s.paneTrees !== prev.paneTrees) {
+        scheduleMetadataSync();
+      }
+    });
+
+    return () => {
+      unsub();
+      if (metaTimer) clearTimeout(metaTimer);
     };
   }, []);
 

@@ -25,7 +25,7 @@ Grab the latest `Tempest.dmg` or `Tempest.zip` from the [GitHub Releases](https:
 
 - **Four agents, one window** -- Claude Code, OpenAI Codex, Pi, and Google Antigravity (`agy`) all run as native tabs. Launch from the `+` menu, command palette, or split toolbar.
 - **Auto-resume** -- Tempest reattaches each agent to its prior session on restart (PID/hook for Claude, session-id watcher for Codex, hook socket for Pi, conversation id from hooks for Antigravity).
-- **Activity indicators** -- Per-workspace dots show whether an agent is *Working*, *Needs Input*, or *Idle* so you know when to come back.
+- **Activity & attention indicators** -- Per-tab and per-workspace dots distinguish *Needs Input* (red), *Done unseen* (blue), *Working* (green), and *Idle* (grey), rolling up with priority Needs Input > Done unseen > Working > Idle. A cross-workspace **Attention** sidebar (`⌘⇧A` cycles to the next waiting agent), clickable macOS notifications, optional sound, Dock badge count, per-workspace mute, and a top-toolbar silence toggle surface waiting agents without spam (Claude and Codex support all states; Antigravity supports Working and Done unseen only; Pi and plain shells pass through raw OSC 9/99 notifications).
 - **Chat history viewer** -- List, full-text search (ripgrep), and view past sessions across Claude / Codex / Pi / Antigravity. "Resume in new tab" relaunches any session in place.
 
 ![Chat history viewer searching past sessions across Claude, Codex, and Pi](website/static/history-viewer.webp)

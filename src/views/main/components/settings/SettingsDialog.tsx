@@ -18,15 +18,20 @@ import { api } from "../../state/rpc-client";
 import { useStore } from "../../state/store";
 import { useOverlay } from "../../state/useOverlay";
 import { applyTheme } from "../../state/theme";
+import {
+  resolveNotificationsConfig,
+  type NotificationsConfig,
+} from "../../../../shared/attention-types";
 import { KeybindingsTab } from "./KeybindingsTab";
 import { FormattingTab } from "./FormattingTab";
+import { NotificationsTab } from "./NotificationsTab";
 import {
   DEFAULT_PANE_OPTIONS,
   getDefaultPaneOption,
   isDefaultWorkspacePaneKind,
 } from "../../models/default-pane";
 
-type Tab = "general" | "remote" | "tools" | "appearance" | "pi" | "codex" | "antigravity" | "lsp" | "diagnostics" | "formatting" | "keybindings";
+type Tab = "general" | "notifications" | "remote" | "tools" | "appearance" | "pi" | "codex" | "antigravity" | "lsp" | "diagnostics" | "formatting" | "keybindings";
 
 const DEFAULT_PERF_LOGGING: Required<PerformanceLoggingConfig> = {
   enabled: false,
@@ -63,6 +68,19 @@ export function SettingsDialog() {
   const [defaultPaneKind, setDefaultPaneKind] = useState<DefaultWorkspacePaneKind>(
     DEFAULT_WORKSPACE_PANE_KIND,
   );
+
+  // Notifications tab state
+  const [notifications, setNotifications] = useState<NotificationsConfig | undefined>(undefined);
+  const touchedNotificationKeysRef = useRef<Set<keyof NotificationsConfig>>(new Set());
+  const handleNotificationsChange = (next: NotificationsConfig) => {
+    const prev = resolveNotificationsConfig(notifications);
+    for (const key of Object.keys(next) as Array<keyof NotificationsConfig>) {
+      if (JSON.stringify(prev[key]) !== JSON.stringify(next[key])) {
+        touchedNotificationKeysRef.current.add(key);
+      }
+    }
+    setNotifications(next);
+  };
 
   // Appearance tab state
   const [theme, setTheme] = useState<"dark" | "light">("dark");
@@ -136,6 +154,7 @@ export function SettingsDialog() {
       );
       setFormatting(cfg.formatting);
       setEditorSaveActions(cfg.editorSaveActions);
+      setNotifications(cfg.notifications);
       setKeybindings(cfg.keybindings ?? {});
       if (cfg.httpServer) {
         setHttpEnabled(cfg.httpServer.enabled);
@@ -165,6 +184,16 @@ export function SettingsDialog() {
     if (!config) return;
     setSaving(true);
 
+    const latestNotifications =
+      useStore.getState().config?.notifications ?? config.notifications;
+    let mergedNotifications = latestNotifications;
+    if (notifications && touchedNotificationKeysRef.current.size > 0) {
+      mergedNotifications = { ...latestNotifications };
+      for (const key of touchedNotificationKeysRef.current) {
+        (mergedNotifications as Record<string, unknown>)[key] = notifications[key];
+      }
+    }
+
     const updated: AppConfig = {
       ...config,
       editor,
@@ -184,6 +213,7 @@ export function SettingsDialog() {
       },
       formatting,
       editorSaveActions,
+      notifications: mergedNotifications,
       httpServer: {
         enabled: httpEnabled,
         port: httpPort,
@@ -279,6 +309,7 @@ export function SettingsDialog() {
       (config.performanceLogging?.eventLoopLagThresholdMs ?? DEFAULT_PERF_LOGGING.eventLoopLagThresholdMs) !== perfEventLoopLagThresholdMs ||
       JSON.stringify(config.formatting ?? null) !== JSON.stringify(formatting ?? null) ||
       JSON.stringify(config.editorSaveActions ?? null) !== JSON.stringify(editorSaveActions ?? null) ||
+      JSON.stringify(config.notifications ?? null) !== JSON.stringify(notifications ?? null) ||
       (config.httpServer?.enabled ?? false) !== httpEnabled ||
       (config.httpServer?.port ?? 7778) !== httpPort ||
       (config.httpServer?.hostname ?? "127.0.0.1") !== httpHostname ||
@@ -351,6 +382,11 @@ export function SettingsDialog() {
             onClick={() => setActiveTab("general")}
           />
           <TabButton
+            label="Notifications"
+            active={activeTab === "notifications"}
+            onClick={() => setActiveTab("notifications")}
+          />
+          <TabButton
             label="Appearance"
             active={activeTab === "appearance"}
             onClick={() => setActiveTab("appearance")}
@@ -421,6 +457,12 @@ export function SettingsDialog() {
                 setVimMode={setVimMode}
                 subscriptionQuotasDisabled={subscriptionQuotasDisabled}
                 setSubscriptionQuotasDisabled={setSubscriptionQuotasDisabled}
+              />
+            )}
+            {activeTab === "notifications" && (
+              <NotificationsTab
+                notifications={notifications}
+                setNotifications={handleNotificationsChange}
               />
             )}
             {activeTab === "appearance" && (

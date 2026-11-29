@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { TempestWorkspace, WorkspaceSidebarInfo, DiffStats } from "../../../../shared/ipc-types";
 import { WorkspaceStatus } from "../../../../shared/ipc-types";
 import { useStore } from "../../state/store";
+import { toggleWorkspaceMuted } from "../../state/actions";
 import { OverlayWrapper } from "../../state/useOverlay";
 import {
   BRANCH_HEALTH_NEUTRAL,
@@ -27,6 +28,7 @@ interface Props {
 function statusLabel(workspace: TempestWorkspace): string {
   switch (workspace.status) {
     case WorkspaceStatus.Working: return "Working...";
+    case WorkspaceStatus.DoneUnseen: return "Done (unseen)";
     case WorkspaceStatus.NeedsInput: return "Needs input";
     case WorkspaceStatus.Exited: return "Exited";
     case WorkspaceStatus.Error: return workspace.errorMessage ?? "Error";
@@ -66,12 +68,18 @@ export function WorkspaceRow({
 }: Props) {
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
 
-  // Hook-driven activity state overrides the workspace status for display
+  // Hook-driven attention/activity state overrides the workspace status for display
   const activity = useStore((s) => s.workspaceActivity[workspace.path]);
-  const effectiveStatus = effectiveWorkspaceStatus(workspace.status, activity);
+  const attention = useStore((s) => s.attentionByWorkspacePath[workspace.path]);
+  const isMuted = useStore((s) =>
+    s.config?.notifications?.mutedWorkspacePaths?.includes(workspace.path) ?? false,
+  );
+  const effectiveStatus = effectiveWorkspaceStatus(workspace.status, activity, attention);
 
   const dotColor = statusDotColor[effectiveStatus] ?? "var(--ctp-overlay0)";
   const isIdle = effectiveStatus === WorkspaceStatus.Idle;
+  const isDoneUnseen = effectiveStatus === WorkspaceStatus.DoneUnseen;
+  const isNeedsInput = effectiveStatus === WorkspaceStatus.NeedsInput;
   const secondaryParts = [sidebarInfo?.bookmarkName, statusLabel({ ...workspace, status: effectiveStatus })].filter(Boolean).join(" \u00B7 ");
 
   return (
@@ -119,6 +127,12 @@ export function WorkspaceRow({
             >
               {isHidden ? "Show Workspace" : "Hide Workspace"}
             </button>
+            <button
+              onClick={() => { setContextMenu(null); void toggleWorkspaceMuted(workspace.path); }}
+              className="w-full text-left px-3 py-1.5 text-[12px] text-[var(--ctp-text)] hover:bg-[var(--ctp-surface1)]"
+            >
+              {isMuted ? "Unmute Notifications" : "Mute Notifications"}
+            </button>
             {workspace.name !== "default" && (
               <>
                 <div className="h-px bg-[var(--ctp-surface1)] mx-2 my-1" />
@@ -158,6 +172,23 @@ export function WorkspaceRow({
         >
           {workspace.name}
         </span>
+        {isMuted && (
+          <svg
+            className="w-3 h-3 flex-shrink-0 text-[var(--ctp-overlay0)]"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <title>Notifications muted for this workspace</title>
+            <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+            <path d="M8.7 3.7A6 6 0 0 1 18 8c0 3.5 1.1 5.3 2 6" />
+            <path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 4-1.5 6-2 7h11" />
+            <line x1="2" y1="2" x2="22" y2="22" />
+          </svg>
+        )}
         <span className="flex-1" />
         {sidebarInfo?.diffStats && (sidebarInfo.diffStats.additions > 0 || sidebarInfo.diffStats.deletions > 0) && (
           <DiffStatsPill stats={sidebarInfo.diffStats} onRefresh={onRefreshDiffStats} />
@@ -167,10 +198,22 @@ export function WorkspaceRow({
       {/* Line 2: status dot + secondary info + shortcut */}
       <div className="flex items-center gap-1 pl-5 min-w-0">
         <span
-          className="inline-block w-1.5 h-1.5 rounded-full flex-shrink-0"
+          className={`inline-block w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+            isNeedsInput ? "animate-pulse" : ""
+          }`}
           style={{ backgroundColor: dotColor, opacity: isIdle ? 0.3 : 1 }}
         />
-        <span className="truncate text-[11px] text-[var(--ctp-overlay1)]">
+        <span
+          className="truncate text-[11px]"
+          style={{
+            color: isNeedsInput
+              ? "var(--ctp-red)"
+              : isDoneUnseen
+                ? "var(--ctp-blue)"
+                : "var(--ctp-overlay1)",
+            fontWeight: isNeedsInput || isDoneUnseen ? 500 : undefined,
+          }}
+        >
           {secondaryParts}
         </span>
         <span className="flex-1" />

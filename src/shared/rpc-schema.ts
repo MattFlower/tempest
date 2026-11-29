@@ -4,6 +4,10 @@
 // ============================================================
 
 import type {
+  AttentionSnapshot,
+} from "./attention-types";
+
+import type {
   ActivityState,
   AgentInboxState,
   AppConfig,
@@ -384,6 +388,32 @@ export interface BunRequests {
   getActivityState: {
     params: void;
     response: Record<string, ActivityState>;
+  };
+
+  // Agent attention state & notifications
+  getAttentionState: {
+    params: void;
+    response: AttentionSnapshot;
+  };
+  playTestNotificationSound: {
+    params: { soundName?: string };
+    response: void;
+  };
+  getNotificationPermissionStatus: {
+    params: void;
+    response: {
+      status: "authorized" | "denied" | "not_determined" | "provisional" | "unavailable";
+    };
+  };
+  openSystemNotificationSettings: {
+    params: void;
+    response: void;
+  };
+  sendTestNotification: {
+    params: { playSound?: boolean; soundName?: string };
+    response: {
+      status: "authorized" | "denied" | "not_determined" | "provisional" | "unavailable";
+    };
   };
 
   // Session state persistence
@@ -1203,7 +1233,42 @@ export interface BunMessages {
   writeToTerminal: { id: string; data: string };
   clipboardWrite: { text: string };
   showNotification: { title: string; body?: string };
-  paneTreeChanged: { workspacePath: string; tree: PaneNodeState; flushNow?: boolean };
+  terminalOscNotification: {
+    terminalId?: string;
+    workspacePath?: string;
+    tabKind?: PaneTabKind;
+    title: string;
+    body?: string;
+  };
+  attentionVisibilityChanged: {
+    windowFocused: boolean;
+    visibleTerminalIds: string[];
+  };
+  markTerminalSeen: { terminalId: string };
+  markAllSeen: void;
+  restoreUnseenTerminals: {
+    entries: Array<{
+      terminalId: string;
+      workspacePath: string;
+      tabKind?: PaneTabKind;
+      tabLabel?: string;
+    }>;
+  };
+  syncTerminalMetadata: {
+    entries: Array<{
+      terminalId: string;
+      workspacePath: string;
+      tabKind?: PaneTabKind;
+      tabLabel?: string;
+    }>;
+  };
+  paneTreeChanged: {
+    workspacePath: string;
+    tree: PaneNodeState;
+    flushNow?: boolean;
+    /** When true, update the workspace's pane tree without changing selectedWorkspacePath. */
+    keepSelectedWorkspace?: boolean;
+  };
   saveLatencyStats: { id: string; stats: LatencyStats };
   terminalScrollbackUpdate: {
     entries: Array<{ terminalId: string; scrollback: string; cwd?: string }>;
@@ -1273,6 +1338,9 @@ export interface WebviewMessages {
   lspServerStateChanged: { state: LspServerState };
   lspMemoryUpdate: { samples: LspMemorySample[] };
   agentInboxChanged: AgentInboxState;
+  attentionStateChanged: AttentionSnapshot;
+  focusAgentTab: { workspacePath: string; terminalId: string };
+  windowFocusChanged: { focused: boolean };
 }
 
 // --- Webview-side requests (Bun calls these and awaits a response) ---

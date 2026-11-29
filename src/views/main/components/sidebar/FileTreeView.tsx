@@ -46,6 +46,7 @@ export function FileTreeView() {
   const setFileTreeVcsStatus = useStore((s) => s.setFileTreeVcsStatus);
   const sidebarInfoMap = useStore((s) => s.sidebarInfo);
   const workspaceActivity = useStore((s) => s.workspaceActivity);
+  const attentionByWorkspacePath = useStore((s) => s.attentionByWorkspacePath);
 
   // Local (ephemeral) filter input — not persisted. Empty string = no filter.
   const [filterQuery, setFilterQuery] = useState("");
@@ -302,7 +303,11 @@ export function FileTreeView() {
       const workspaces = [...(workspacesByRepo[repo.id] ?? [])].sort(wsSort);
       for (const ws of workspaces) {
         const wsExpanded = !!expandedWorkspaces[ws.path];
-        const effectiveStatus = effectiveWorkspaceStatus(ws.status, workspaceActivity[ws.path]);
+        const effectiveStatus = effectiveWorkspaceStatus(
+          ws.status,
+          workspaceActivity[ws.path],
+          attentionByWorkspacePath[ws.path],
+        );
         out.push({
           id: `workspace:${ws.path}`,
           kind: "workspace",
@@ -421,6 +426,7 @@ export function FileTreeView() {
     vcsBadgeByPath,
     sidebarInfoMap,
     workspaceActivity,
+    attentionByWorkspacePath,
   ]);
 
   // Apply the filter box: keep only rows whose label fuzzy-matches the query,

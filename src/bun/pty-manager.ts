@@ -1,4 +1,10 @@
-import { DaemonBackend, type AdoptedTerminalState } from "./pty-daemon-client";
+import {
+  DaemonBackend,
+  discoverOtherDaemonBuilds,
+  pruneDeadDaemonFiles,
+  type AdoptedTerminalState,
+  type DaemonBackendOptions,
+} from "./pty-daemon-client";
 import { PtyHost } from "./pty-host";
 
 // PtyManager is the app's single entry point for terminals. It resolves the
@@ -12,6 +18,7 @@ import { PtyHost } from "./pty-host";
 // sequence, recent output and exit code locally.
 
 type OutputCallback = (id: string, data: string, seq: number) => void;
+type HookCallback = (payload: string, replayed: boolean) => void;
 type ExitCallback = (id: string, exitCode: number) => void;
 
 function prependPathDir(currentPath: string | undefined, dir: string): string {
@@ -25,9 +32,18 @@ function prependPathDir(currentPath: string | undefined, dir: string): string {
 
 export class PtyManager {
   private readonly local = new PtyHost();
+  /** Daemon of this app's own build: the only one new terminals go to. */
   private daemon: DaemonBackend | null = null;
+  private daemonOptions: DaemonBackendOptions | null = null;
+  /**
+   * Daemons started by earlier builds of the app that still hold terminals.
+   * Attach-only: they drain and exit when their last terminal does.
+   */
+  private olderDaemons: DaemonBackend[] = [];
   private outputCallbacks: OutputCallback[] = [];
   private exitCallbacks: ExitCallback[] = [];
+  private hookCallbacks: HookCallback[] = [];
+  private mcpUpstream: { port: number; token: string } | null = null;
   /** Ids with a create in flight, so a concurrent create for the same id is refused. */
   private creating = new Set<string>();
 
@@ -50,16 +66,78 @@ export class PtyManager {
         cb(id, exitCode);
       }
     });
+    if (backend instanceof DaemonBackend) {
+      backend.onHook((payload, replayed) => {
+        for (const cb of this.hookCallbacks) cb(payload, replayed);
+      });
+    }
+  }
+
+  /**
+   * Hook events agents sent to a daemon's hook socket, as raw JSON text.
+   * `replayed` marks events from before this app connected.
+   */
+  onHook(cb: HookCallback) {
+    this.hookCallbacks.push(cb);
+  }
+
+  /**
+   * Hook socket to give agents about to be started, or null when terminals
+   * are not daemon-hosted and the app's own socket should be used.
+   */
+  daemonHookSocketPath(): string | null {
+    const daemon = this.daemon;
+    return daemon?.connected && !daemon.isIncompatible ? daemon.hookSocketPath : null;
+  }
+
+  /**
+   * Attach app-owned metadata to a terminal so it survives an app restart.
+   * A no-op for in-process terminals, which do not.
+   */
+  setTerminalMeta(id: string, meta: unknown): void {
+    this.allDaemons().find((d) => d.owns(id))?.setMeta(id, meta);
+  }
+
+  /** Metadata stored with terminals that were found running at launch. */
+  adoptedTerminalMeta(): Array<{ id: string; meta: unknown }> {
+    return this.allDaemons().flatMap((d) => d.adoptedTerminalMeta());
+  }
+
+  /**
+   * MCP port and master secret to give agents about to be started, or null
+   * when the app's own MCP server should be used directly.
+   */
+  daemonMcpEndpoint(): { port: number; secret: string } | null {
+    return this.daemon?.mcpEndpoint ?? null;
+  }
+
+  /**
+   * Tell every daemon where the app's MCP server is. Each daemon's front
+   * door forwards to it, so agents from any generation reach this app.
+   */
+  setMcpUpstream(port: number, token: string): void {
+    this.mcpUpstream = { port, token };
+    for (const daemon of this.allDaemons()) daemon.setMcpUpstream(port, token);
+  }
+
+  /** Start (or connect to) this build's daemon. False means terminals will run in-process. */
+  async startDaemon(): Promise<boolean> {
+    return (await this.daemon?.ensureConnected(true)) ?? false;
   }
 
   /**
    * Route new terminals through a tempest-ptyd daemon. Terminals fall back
    * to the in-process host whenever the daemon cannot be reached.
    */
-  setDaemonBackend(daemon: DaemonBackend): void {
+  setDaemonBackend(daemon: DaemonBackend, options?: DaemonBackendOptions): void {
     if (this.daemon) throw new Error("Daemon backend is already set");
     this.daemon = daemon;
+    this.daemonOptions = options ?? null;
     this.wireBackend(daemon);
+  }
+
+  private allDaemons(): DaemonBackend[] {
+    return this.daemon ? [this.daemon, ...this.olderDaemons] : this.olderDaemons;
   }
 
   /**
@@ -69,8 +147,36 @@ export class PtyManager {
    */
   async adoptRunningTerminals(): Promise<string[]> {
     const daemon = this.daemon;
-    if (!daemon || !(await daemon.ensureConnected(false))) return [];
-    return daemon.runningIds();
+    if (!daemon) return [];
+    await daemon.ensureConnected(false);
+
+    // Daemons left by earlier builds of the app keep their terminals until
+    // those exit. Connect to each so its terminals reattach like any other.
+    const options = this.daemonOptions;
+    if (options && this.olderDaemons.length === 0) {
+      for (const build of discoverOtherDaemonBuilds(options.dir, options.build)) {
+        const older = new DaemonBackend({ ...options, build, scriptPath: null });
+        if (!(await older.ensureConnected(false))) {
+          pruneDeadDaemonFiles(options.dir, build);
+          continue;
+        }
+        this.olderDaemons.push(older);
+        this.wireBackend(older);
+        if (this.mcpUpstream) older.setMcpUpstream(this.mcpUpstream.port, this.mcpUpstream.token);
+        console.log(`[pty] Attached to daemon from an earlier build (${build})`);
+      }
+    }
+    return this.allDaemons().flatMap((d) => d.runningIds());
+  }
+
+  /**
+   * Terminals held by daemons whose protocol this app no longer speaks.
+   * They keep running and can be stopped, but not attached.
+   */
+  incompatibleTerminals(): Array<{ build: string; id: string; pid: number; meta?: unknown }> {
+    return this.allDaemons().flatMap((d) =>
+      d.incompatibleTerminals().map((t) => ({ build: d.build, id: t.id, pid: t.pid, meta: t.meta })),
+    );
   }
 
   /**
@@ -79,7 +185,8 @@ export class PtyManager {
    * and null for every other terminal.
    */
   async syncAdopted(id: string): Promise<AdoptedTerminalState | null> {
-    return (await this.daemon?.syncAdopted(id)) ?? null;
+    const daemon = this.allDaemons().find((d) => d.owns(id));
+    return (await daemon?.syncAdopted(id)) ?? null;
   }
 
   /**
@@ -88,19 +195,23 @@ export class PtyManager {
    */
   async stopAll(): Promise<number> {
     this.local.killAll();
-    const daemon = this.daemon;
-    if (!daemon?.connected) return 0;
-    return await daemon.shutdownDaemon();
+    let remaining = 0;
+    for (const daemon of this.allDaemons()) {
+      if (!daemon.connected) continue;
+      const left = await daemon.shutdownDaemon();
+      remaining += left < 0 ? 1 : left;
+    }
+    return remaining;
   }
 
   /** Let go of daemon-hosted terminals without stopping them. */
   detach(): void {
     this.local.killAll();
-    this.daemon?.close();
+    for (const daemon of this.allDaemons()) daemon.close();
   }
 
   private backendFor(id: string): PtyHost | DaemonBackend {
-    return this.daemon?.owns(id) ? this.daemon : this.local;
+    return this.allDaemons().find((d) => d.owns(id)) ?? this.local;
   }
 
   setExtraPathDir(dir: string | null): void {
@@ -175,7 +286,7 @@ export class PtyManager {
     rows: number;
   }): Promise<{ success: boolean; error?: string }> {
     const id = params.id;
-    if (this.creating.has(id) || this.daemon?.isRunning(id)) {
+    if (this.creating.has(id) || this.allDaemons().some((d) => d.isRunning(id))) {
       return { success: false, error: `Terminal ${id} already exists` };
     }
 
@@ -228,16 +339,22 @@ export class PtyManager {
 
   /** Whether a terminal with this id is currently alive. */
   isRunning(id: string): boolean {
-    return this.local.isRunning(id) || this.daemon?.isRunning(id) === true;
+    return this.local.isRunning(id) || this.allDaemons().some((d) => d.isRunning(id));
   }
 
   /** Find the terminal ID that owns a given PID (reverse lookup). */
   findTerminalByPid(pid: number): string | undefined {
-    return this.local.findTerminalByPid(pid) ?? this.daemon?.findTerminalByPid(pid);
+    const local = this.local.findTerminalByPid(pid);
+    if (local) return local;
+    for (const daemon of this.allDaemons()) {
+      const id = daemon.findTerminalByPid(pid);
+      if (id) return id;
+    }
+    return undefined;
   }
 
   killAll() {
     this.local.killAll();
-    this.daemon?.killAll();
+    for (const daemon of this.allDaemons()) daemon.killAll();
   }
 }

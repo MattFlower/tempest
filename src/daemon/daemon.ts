@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import { PtyHost } from "../bun/pty-host";
+import { McpFrontDoor } from "./mcp-front-door";
 import { ModeTracker } from "./mode-tracker";
 import {
   daemonPaths,
@@ -44,6 +45,10 @@ import {
 const MAX_CLIENT_BACKLOG_BYTES = 64 * 1024 * 1024;
 const DEFAULT_IDLE_EXIT_MS = 30_000;
 const KILL_GRACE_MS = 3_000;
+/** Hook events retained per agent process, and in total, for replay to a returning app. */
+const MAX_HOOK_EVENTS_PER_PID = 200;
+const MAX_HOOK_EVENTS = 4_000;
+const MAX_HOOK_PAYLOAD_BYTES = 256 * 1024;
 
 export interface PtyDaemonOptions {
   dir: string;
@@ -66,6 +71,7 @@ interface TerminalRecord {
   meta?: unknown;
   /** Modes set by output that may already have left the ring. */
   modes: ModeTracker;
+  pid?: number;
 }
 
 function safeTokenEqual(a: string, b: string): boolean {
@@ -115,6 +121,13 @@ export class PtyDaemon {
   private readonly records = new Map<string, TerminalRecord>();
   private readonly token = randomBytes(32).toString("hex");
   private server: ReturnType<typeof Bun.listen> | null = null;
+  private hookServer: ReturnType<typeof Bun.listen> | null = null;
+  private readonly mcp = new McpFrontDoor();
+  /** The client whose MCP server the front door currently forwards to. */
+  private mcpUpstreamClient: Client | null = null;
+  /** Hook events in arrival order. Kept while the app is away so it can catch up. */
+  private hookJournal: Array<{ n: number; pid: number; payload: string }> = [];
+  private hookCounter = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectPolicy: DisconnectPolicy = "kill";
   private holdsLock = false;
@@ -135,6 +148,11 @@ export class PtyDaemon {
       }
     });
     this.host.onExit((id, code) => {
+      const record = this.records.get(id);
+      if (record?.pid) {
+        // The agent is gone; its history can no longer affect anything.
+        this.hookJournal = this.hookJournal.filter((e) => e.pid !== record.pid);
+      }
       this.records.delete(id);
       this.broadcast(encodeJsonFrame({ t: "ev", ev: "exit", id, code }));
       this.updateIdleTimer();
@@ -192,6 +210,13 @@ export class PtyDaemon {
       },
     });
     chmodSync(this.paths.socketPath, 0o600);
+    this.startHookServer();
+    try {
+      this.mcp.start();
+    } catch (err) {
+      // Agents started by this daemon simply get no Tempest MCP tools.
+      console.error("[ptyd] MCP front door failed to start:", err);
+    }
 
     const info: DaemonInfo = {
       pid: process.pid,
@@ -209,6 +234,67 @@ export class PtyDaemon {
     console.log(`[ptyd] pid ${process.pid} build ${this.build} listening on ${this.paths.socketPath}`);
     this.updateIdleTimer();
     return true;
+  }
+
+  /**
+   * Agents' hook commands connect here, send one JSON object and disconnect
+   * (the format tempest-hook.ts has always used). Accepting immediately,
+   * whether or not the app is connected, is what keeps a hook from stalling
+   * its agent while Tempest is closed.
+   */
+  private startHookServer(): void {
+    try {
+      unlinkSync(this.paths.hookSocketPath);
+    } catch {
+      // No stale socket
+    }
+    const self = this;
+    this.hookServer = Bun.listen<{ chunks: Uint8Array[]; bytes: number }>({
+      unix: this.paths.hookSocketPath,
+      socket: {
+        open(socket) {
+          socket.data = { chunks: [], bytes: 0 };
+        },
+        data(socket, data) {
+          const state = socket.data;
+          state.bytes += data.byteLength;
+          if (state.bytes > MAX_HOOK_PAYLOAD_BYTES) {
+            state.chunks = [];
+            socket.end();
+            return;
+          }
+          state.chunks.push(new Uint8Array(data));
+        },
+        close(socket) {
+          const state = socket.data;
+          if (!state || state.chunks.length === 0 || state.bytes > MAX_HOOK_PAYLOAD_BYTES) return;
+          self.recordHookEvent(Buffer.concat(state.chunks).toString("utf-8"));
+        },
+        error() {},
+      },
+    });
+    chmodSync(this.paths.hookSocketPath, 0o600);
+  }
+
+  private recordHookEvent(payload: string): void {
+    let pid = 0;
+    try {
+      pid = Number((JSON.parse(payload) as { pid?: unknown }).pid) || 0;
+    } catch {
+      return; // Not JSON: nothing the app could use.
+    }
+    const n = ++this.hookCounter;
+    this.hookJournal.push({ n, pid, payload });
+
+    let forPid = 0;
+    for (const entry of this.hookJournal) if (entry.pid === pid) forPid++;
+    if (forPid > MAX_HOOK_EVENTS_PER_PID) {
+      const index = this.hookJournal.findIndex((e) => e.pid === pid);
+      this.hookJournal.splice(index, 1);
+    }
+    if (this.hookJournal.length > MAX_HOOK_EVENTS) this.hookJournal.shift();
+
+    this.broadcast(encodeJsonFrame({ t: "ev", ev: "hook", n, payload }));
   }
 
   /**
@@ -324,6 +410,7 @@ export class PtyDaemon {
         protocol: PROTOCOL_VERSION,
         daemon: { pid: process.pid, build: this.build },
         terminals: this.describeTerminals(),
+        mcp: this.mcp.port > 0 ? { port: this.mcp.port, secret: this.mcp.secret } : undefined,
       });
       return;
     }
@@ -353,6 +440,7 @@ export class PtyDaemon {
             startedAt: new Date().toISOString(),
             meta: req.meta,
             modes: new ModeTracker(),
+            pid: result.pid,
           });
           this.updateIdleTimer();
         }
@@ -411,6 +499,24 @@ export class PtyDaemon {
         const record = this.records.get(req.id);
         if (record) record.meta = req.meta;
         this.respond(client, req.rid, { ok: !!record });
+        return;
+      }
+
+      case "mcpUpstream":
+        this.mcp.setUpstream({ port: req.port, token: req.token });
+        this.mcpUpstreamClient = client;
+        this.respond(client, req.rid, { ok: true });
+        return;
+
+      case "hooks": {
+        const after = typeof req.after === "number" ? req.after : 0;
+        this.respond(client, req.rid, {
+          ok: true,
+          last: this.hookCounter,
+          events: this.hookJournal
+            .filter((e) => e.n > after)
+            .map((e) => ({ n: e.n, payload: e.payload })),
+        });
         return;
       }
 
@@ -476,6 +582,10 @@ export class PtyDaemon {
 
   private handleClose(client: Client | undefined): void {
     if (!client || !this.clients.delete(client)) return;
+    if (this.mcpUpstreamClient === client) {
+      this.mcpUpstreamClient = null;
+      this.mcp.setUpstream(null);
+    }
     const hasAuthedClient = Array.from(this.clients).some((c) => c.authed);
     if (client.authed && !hasAuthedClient && this.disconnectPolicy === "kill" && this.host.size > 0) {
       console.log(`[ptyd] last client left; stopping ${this.host.size} terminal(s)`);
@@ -532,8 +642,15 @@ export class PtyDaemon {
       // Already stopped
     }
     this.server = null;
+    try {
+      this.hookServer?.stop(true);
+    } catch {
+      // Already stopped
+    }
+    this.hookServer = null;
+    this.mcp.stop();
 
-    const files = [this.paths.socketPath, this.paths.infoPath];
+    const files = [this.paths.socketPath, this.paths.hookSocketPath, this.paths.infoPath];
     if (this.holdsLock) files.push(this.paths.lockPath);
     for (const file of files) {
       try {

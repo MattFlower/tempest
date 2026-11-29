@@ -63,7 +63,14 @@ export type DaemonRequest =
     }
   | { op: "attach"; id: string }
   | { op: "resize"; id: string; cols: number; rows: number }
-  | { op: "setMeta"; id: string; meta: unknown };
+  | { op: "setMeta"; id: string; meta: unknown }
+  /**
+   * Tell the daemon where the app's MCP server is, so its front door can
+   * forward to it. Forgotten when this client disconnects.
+   */
+  | { op: "mcpUpstream"; port: number; token: string }
+  /** Returns every retained hook event with a number greater than `after`. */
+  | { op: "hooks"; after?: number };
 
 export type DaemonRequestEnvelope = DaemonRequest & {
   t: "req";
@@ -79,7 +86,15 @@ export interface DaemonResponse {
   [key: string]: unknown;
 }
 
-export type DaemonEvent = { t: "ev"; ev: "exit"; id: string; code: number };
+export type DaemonEvent =
+  | { t: "ev"; ev: "exit"; id: string; code: number }
+  /** A hook event an agent sent to the daemon's hook socket. `payload` is the hook's JSON text, unparsed. */
+  | { t: "ev"; ev: "hook"; n: number; payload: string };
+
+export interface JournaledHookEvent {
+  n: number;
+  payload: string;
+}
 
 export type DaemonMessage = DaemonRequestEnvelope | DaemonResponse | DaemonEvent;
 

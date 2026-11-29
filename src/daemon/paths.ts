@@ -17,6 +17,8 @@ const MAX_SOCKET_PATH_BYTES = 100;
 export interface DaemonPaths {
   dir: string;
   socketPath: string;
+  /** Socket agents' hook commands connect to. Same wire format as the app's legacy hook socket. */
+  hookSocketPath: string;
   infoPath: string;
   lockPath: string;
   logPath: string;
@@ -38,14 +40,17 @@ export function daemonDir(tempestDir: string, channel: string): string {
 export function daemonPaths(dir: string, build: string): DaemonPaths {
   const base = `ptyd-${build}`;
   let socketPath = join(dir, `${base}.sock`);
-  if (Buffer.byteLength(socketPath) > MAX_SOCKET_PATH_BYTES) {
+  let hookSocketPath = join(dir, `${base}.hook.sock`);
+  if (Buffer.byteLength(hookSocketPath) > MAX_SOCKET_PATH_BYTES) {
     // Deep config dirs (tests, custom TEMPEST_CONFIG_DIR) overflow sun_path.
     const dirHash = createHash("sha256").update(dir).digest("hex").slice(0, 10);
     socketPath = join(fallbackSocketDir(), `ptyd-${dirHash}-${build}.sock`);
+    hookSocketPath = join(fallbackSocketDir(), `ptyd-${dirHash}-${build}.hook.sock`);
   }
   return {
     dir,
     socketPath,
+    hookSocketPath,
     infoPath: join(dir, `${base}.json`),
     lockPath: join(dir, `${base}.lock`),
     logPath: join(dir, `${base}.log`),

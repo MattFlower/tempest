@@ -4,11 +4,19 @@ import {
   existsSync,
   openSync,
   readFileSync,
+  readdirSync,
   statSync,
   truncateSync,
+  unlinkSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { daemonPaths, ensurePrivateDir, type DaemonInfo, type DaemonPaths } from "../daemon/paths";
+import {
+  daemonPaths,
+  ensurePrivateDir,
+  isPidAlive,
+  type DaemonInfo,
+  type DaemonPaths,
+} from "../daemon/paths";
 import {
   FRAME_JSON,
   FRAME_OUTPUT,
@@ -20,6 +28,7 @@ import {
   encodeJsonFrame,
   type DaemonRequest,
   type DaemonResponse,
+  type JournaledHookEvent,
   type DisconnectPolicy,
   type TerminalDescriptor,
 } from "../daemon/protocol";
@@ -68,6 +77,49 @@ export function computeDaemonBuild(scriptPath: string): string {
   return `p${PROTOCOL_VERSION}-${hash}`;
 }
 
+/**
+ * Builds of the daemon that have published an info file in `dir`, other than
+ * `currentBuild`. These are daemons started by an earlier version of the app
+ * that may still hold terminals.
+ */
+export function discoverOtherDaemonBuilds(dir: string, currentBuild: string): string[] {
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const builds: string[] = [];
+  for (const entry of entries) {
+    const match = /^ptyd-(.+)\.json$/.exec(entry);
+    if (match && match[1] !== currentBuild) builds.push(match[1]!);
+  }
+  return builds;
+}
+
+/**
+ * Remove the files of a daemon that died without cleaning up (crash,
+ * SIGKILL). Does nothing while the recorded pid is alive.
+ */
+export function pruneDeadDaemonFiles(dir: string, build: string): boolean {
+  const paths = daemonPaths(dir, build);
+  let pid = 0;
+  try {
+    pid = Number((JSON.parse(readFileSync(paths.infoPath, "utf-8")) as Partial<DaemonInfo>).pid);
+  } catch {
+    // Unreadable info file: treat as dead.
+  }
+  if (isPidAlive(pid)) return false;
+  for (const file of [paths.infoPath, paths.socketPath, paths.hookSocketPath, paths.lockPath]) {
+    try {
+      unlinkSync(file);
+    } catch {
+      // Already removed
+    }
+  }
+  return true;
+}
+
 export interface DaemonBackendOptions {
   /** Daemon state directory (already namespaced by channel). */
   dir: string;
@@ -80,6 +132,8 @@ export interface DaemonBackendOptions {
   /** Passed to a daemon we start; mainly for tests. */
   idleExitMs?: number;
 }
+
+export type HookCallback = (payload: string, replayed: boolean) => void;
 
 interface Mirror {
   pid: number;
@@ -116,6 +170,17 @@ export class DaemonBackend {
   private exitedOrder: string[] = [];
   private outputCallbacks: RawOutputCallback[] = [];
   private exitCallbacks: ExitCallback[] = [];
+  private hookCallbacks: HookCallback[] = [];
+  /** Number of the newest hook event handed to callbacks. */
+  private lastHookEvent = 0;
+  /** App-owned metadata of terminals found running at connect, as the daemon stored it. */
+  private adoptedMeta = new Map<string, unknown>();
+  /** The daemon's MCP front door: what agents it hosts are told to connect to. */
+  private mcp: { port: number; secret: string } | null = null;
+  /** The app's MCP server, re-announced to the daemon on every connect. */
+  private mcpUpstream: { port: number; token: string } | null = null;
+  /** Live hook events held back until the journal replay has been delivered. */
+  private heldHookEvents: JournaledHookEvent[] | null = null;
 
   private socket: DaemonSocket | null = null;
   private writer: FrameWriter | null = null;
@@ -125,6 +190,11 @@ export class DaemonBackend {
   private pending = new Map<number, PendingRequest>();
   private closing = false;
   private readonly textEncoder = new TextEncoder();
+  /**
+   * Set when the daemon speaks a protocol this app does not. Its terminals
+   * cannot be attached, only listed and stopped (the frozen core).
+   */
+  private incompatible: { protocol: number; terminals: TerminalDescriptor[] } | null = null;
 
   constructor(options: DaemonBackendOptions) {
     this.options = options;
@@ -137,6 +207,49 @@ export class DaemonBackend {
 
   onExit(cb: ExitCallback) {
     this.exitCallbacks.push(cb);
+  }
+
+  /**
+   * Hook events agents sent to the daemon. `replayed` is true for events
+   * that happened before this connection (while the app was closed).
+   */
+  onHook(cb: HookCallback) {
+    this.hookCallbacks.push(cb);
+  }
+
+  /**
+   * MCP address and master secret to derive agents' tokens from, or null
+   * when this daemon has no front door.
+   */
+  get mcpEndpoint(): { port: number; secret: string } | null {
+    return this.connected && !this.incompatible ? this.mcp : null;
+  }
+
+  /**
+   * Store app-owned metadata with a terminal. The daemon never reads it; it
+   * hands it back to whichever app instance next connects.
+   */
+  setMeta(id: string, meta: unknown): void {
+    if (!this.mirrors.get(id)?.running) return;
+    this.post({ op: "setMeta", id, meta });
+  }
+
+  /** Metadata of terminals that were already running when this client connected. */
+  adoptedTerminalMeta(): Array<{ id: string; meta: unknown }> {
+    return Array.from(this.adoptedMeta, ([id, meta]) => ({ id, meta })).filter((t) =>
+      this.isRunning(t.id),
+    );
+  }
+
+  /** Point the daemon's MCP front door at the app's MCP server. */
+  setMcpUpstream(port: number, token: string): void {
+    this.mcpUpstream = { port, token };
+    if (this.connected && !this.incompatible) this.post({ op: "mcpUpstream", port, token });
+  }
+
+  /** Socket path to hand to agents hosted by this daemon. */
+  get hookSocketPath(): string {
+    return this.paths.hookSocketPath;
   }
 
   get connected(): boolean {
@@ -228,19 +341,64 @@ export class DaemonBackend {
       client: { pid: process.pid },
       onDisconnect: this.options.onDisconnect ?? "kill",
     });
-    if (!hello.ok || hello.protocol !== PROTOCOL_VERSION) {
-      console.warn(
-        `[pty-daemon] handshake rejected: ${hello.error ?? `protocol ${String(hello.protocol)}`}`,
-      );
+    if (!hello.ok) {
+      console.warn(`[pty-daemon] handshake rejected: ${hello.error}`);
       this.dropSocket(socket);
       return false;
+    }
+    if (hello.protocol !== PROTOCOL_VERSION) {
+      // Stay connected: `list`, `kill` and `shutdown` never change, so these
+      // terminals can still be shown and stopped. They are not adopted.
+      const terminals = (hello.terminals as TerminalDescriptor[] | undefined) ?? [];
+      this.incompatible = { protocol: Number(hello.protocol), terminals };
+      console.warn(
+        `[pty-daemon] daemon ${this.options.build} speaks protocol ${String(hello.protocol)}; ` +
+          `${terminals.length} terminal(s) can be stopped but not attached`,
+      );
+      return true;
     }
 
     for (const terminal of (hello.terminals as TerminalDescriptor[] | undefined) ?? []) {
       this.adopt(terminal);
     }
+    const mcp = hello.mcp as { port?: unknown; secret?: unknown } | undefined;
+    this.mcp =
+      typeof mcp?.port === "number" && typeof mcp.secret === "string"
+        ? { port: mcp.port, secret: mcp.secret }
+        : null;
+    if (this.mcpUpstream) this.post({ op: "mcpUpstream", ...this.mcpUpstream });
+    await this.replayHookJournal();
     console.log(`[pty-daemon] connected to daemon pid ${info.pid} (${this.options.build})`);
     return true;
+  }
+
+  /**
+   * Deliver, in order, the hook events the daemon retained that this client
+   * has not seen, then any that arrived meanwhile.
+   */
+  private async replayHookJournal(): Promise<void> {
+    this.heldHookEvents = [];
+    const res = await this.request({ op: "hooks", after: this.lastHookEvent });
+    const held = this.heldHookEvents;
+    this.heldHookEvents = null;
+    if (res.ok) {
+      for (const event of (res.events as JournaledHookEvent[] | undefined) ?? []) {
+        this.deliverHook(event, true);
+      }
+    }
+    for (const event of held) this.deliverHook(event, false);
+  }
+
+  private deliverHook(event: JournaledHookEvent, replayed: boolean): void {
+    if (event.n <= this.lastHookEvent) return;
+    this.lastHookEvent = event.n;
+    for (const cb of this.hookCallbacks) {
+      try {
+        cb(event.payload, replayed);
+      } catch (err) {
+        console.warn("[pty-daemon] hook callback failed:", err);
+      }
+    }
   }
 
   private startDaemon(): void {
@@ -278,6 +436,19 @@ export class DaemonBackend {
     }
   }
 
+  get build(): string {
+    return this.options.build;
+  }
+
+  /** Terminals held by a daemon whose protocol this app cannot speak. */
+  incompatibleTerminals(): TerminalDescriptor[] {
+    return this.incompatible?.terminals ?? [];
+  }
+
+  get isIncompatible(): boolean {
+    return this.incompatible !== null;
+  }
+
   /** Start mirroring a terminal the daemon already holds. */
   private adopt(terminal: TerminalDescriptor): void {
     if (this.mirrors.get(terminal.id)?.running) return;
@@ -285,6 +456,7 @@ export class DaemonBackend {
     ring.seq = terminal.seq;
     this.forgetExited(terminal.id);
     this.mirrors.set(terminal.id, { pid: terminal.pid, ring, running: true, needsSync: true });
+    if (terminal.meta !== undefined) this.adoptedMeta.set(terminal.id, terminal.meta);
   }
 
   private request(req: DaemonRequest): Promise<DaemonResponse> {
@@ -340,6 +512,10 @@ export class DaemonBackend {
           pending.resolve(message);
         } else if (message.t === "ev" && message.ev === "exit") {
           this.markExited(message.id, message.code);
+        } else if (message.t === "ev" && message.ev === "hook") {
+          const event = { n: message.n, payload: message.payload };
+          if (this.heldHookEvents) this.heldHookEvents.push(event);
+          else this.deliverHook(event, false);
         }
       }
     }
@@ -391,6 +567,9 @@ export class DaemonBackend {
   }
 
   async spawn(params: PtySpawnParams): Promise<PtySpawnResult & { transport?: boolean }> {
+    if (this.incompatible) {
+      return { success: false, error: "daemon protocol mismatch", transport: true };
+    }
     const res = await this.request({ op: "spawn", ...params });
     if (!res.ok) {
       return { success: false, error: res.error ?? "spawn failed", transport: res.transport === true };

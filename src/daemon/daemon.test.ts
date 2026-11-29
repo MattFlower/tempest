@@ -255,6 +255,133 @@ describe("tempest-ptyd", () => {
     await waitFor(() => !isPidAlive(childPid), "background child stopped");
   }, 10_000);
 
+  test("hook events are relayed live and journaled for a client that arrives later", async () => {
+    const hookScript = resolve(import.meta.dir, "../bun/hooks/tempest-hook.ts");
+    const sendHook = async (socketPath: string, eventType: string, body: object) => {
+      // The real hook command, exactly as an agent runs it.
+      const proc = Bun.spawn([process.execPath, hookScript, eventType, socketPath], {
+        stdin: new TextEncoder().encode(JSON.stringify(body)),
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      const started = performance.now();
+      expect(await proc.exited).toBe(0);
+      return performance.now() - started;
+    };
+
+    const first = backend({ onDisconnect: "keep" });
+    await first.ensureConnected(true);
+    const spawned = await first.spawn({ id: "agent", command: ["/bin/cat"], cwd: root, env: ENV, cols: 80, rows: 24 });
+    const socketPath = first.hookSocketPath;
+    expect(statSync(socketPath).mode & 0o777).toBe(0o600);
+
+    const live: Array<{ event: any; replayed: boolean }> = [];
+    first.onHook((payload, replayed) => live.push({ event: JSON.parse(payload), replayed }));
+    await sendHook(socketPath, "user_prompt", { session_id: "s1", cwd: root });
+    await waitFor(() => live.length === 1, "live hook event");
+    expect(live[0]!.replayed).toBeFalse();
+    expect(live[0]!.event).toMatchObject({ event_type: "user_prompt", session_id: "s1" });
+    first.close();
+
+    // App closed: the hook must still return promptly, and be kept.
+    const elapsed = await sendHook(socketPath, "stop", { session_id: "s1", cwd: root });
+    expect(elapsed).toBeLessThan(2000);
+    await sendHook(socketPath, "notification", { session_id: "s1", cwd: root });
+
+    const second = backend({ onDisconnect: "keep", scriptPath: null });
+    const seen: Array<{ type: string; replayed: boolean }> = [];
+    second.onHook((payload, replayed) => seen.push({ type: JSON.parse(payload).event_type, replayed }));
+    await second.ensureConnected(false);
+    expect(seen).toEqual([
+      { type: "user_prompt", replayed: true },
+      { type: "stop", replayed: true },
+      { type: "notification", replayed: true },
+    ]);
+
+    await sendHook(socketPath, "user_prompt", { session_id: "s1", cwd: root });
+    await waitFor(() => seen.length === 4, "live hook after replay");
+    expect(seen[3]).toEqual({ type: "user_prompt", replayed: false });
+    expect(isPidAlive(spawned.pid!)).toBeTrue();
+  });
+
+  test("a hook fails fast when the daemon is gone", async () => {
+    const b = backend();
+    await b.ensureConnected(true);
+    const socketPath = b.hookSocketPath;
+    await b.shutdownDaemon();
+    await waitFor(() => !existsSync(socketPath), "hook socket removed");
+
+    const hookScript = resolve(import.meta.dir, "../bun/hooks/tempest-hook.ts");
+    const started = performance.now();
+    const proc = Bun.spawn([process.execPath, hookScript, "stop", socketPath], {
+      stdin: new TextEncoder().encode("{}"),
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    expect(await proc.exited).toBe(0);
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+
+  test("an agent's MCP address and token keep working across app restarts", async () => {
+    const makeApp = (label: string) =>
+      Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        async fetch(req) {
+          const body = (await req.json()) as { id: number };
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: `${label}:${req.headers.get("Authorization")}` }] },
+          });
+        },
+      });
+    const { deriveMcpSessionToken } = await import("../bun/mcp/mcp-http-server");
+
+    const first = backend({ onDisconnect: "keep" });
+    await first.ensureConnected(true);
+    await first.spawn({ id: "agent", command: ["/bin/cat"], cwd: root, env: ENV, cols: 80, rows: 24 });
+    const endpoint = first.mcpEndpoint!;
+    // What the agent is given at spawn and holds for its whole life.
+    const agentUrl = `http://127.0.0.1:${endpoint.port}/mcp/wskey/agent`;
+    const agentToken = deriveMcpSessionToken(endpoint.secret, "wskey", "agent");
+    const callTool = async () => {
+      const res = await fetch(agentUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${agentToken}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {} }),
+      });
+      return (await res.json()) as any;
+    };
+
+    const app1 = makeApp("app1");
+    first.setMcpUpstream(app1.port!, "token-1");
+    await waitFor(() => first.connected, "connected");
+    await Bun.sleep(50);
+    expect((await callTool()).result.content[0].text).toBe(
+      `app1:Bearer ${deriveMcpSessionToken("token-1", "wskey", "agent")}`,
+    );
+
+    // App quits: same address, prompt and well-formed failure.
+    first.close();
+    app1.stop(true);
+    await Bun.sleep(50);
+    const closed = await callTool();
+    expect(closed.result.isError).toBeTrue();
+
+    // A new app instance, with a different port and token of its own.
+    const app2 = makeApp("app2");
+    const second = backend({ onDisconnect: "keep", scriptPath: null });
+    second.setMcpUpstream(app2.port!, "token-2");
+    await second.ensureConnected(false);
+    expect(second.mcpEndpoint).toEqual(endpoint);
+    await Bun.sleep(50);
+    expect((await callTool()).result.content[0].text).toBe(
+      `app2:Bearer ${deriveMcpSessionToken("token-2", "wskey", "agent")}`,
+    );
+    app2.stop(true);
+  });
+
   test("reports terminals as exited when the daemon dies", async () => {
     const b = backend();
     await b.ensureConnected(true);
@@ -390,6 +517,55 @@ describe("PtyManager with a daemon backend", () => {
       await daemon.shutdownDaemon();
       daemon.close();
     }
+  });
+
+  test("terminals held by an earlier build's daemon reattach while new ones go to the current build", async () => {
+    const dir = daemonDir(root, "test");
+    const old = new DaemonBackend({ dir, build: "old", scriptPath: SCRIPT, idleExitMs: 200, onDisconnect: "keep" });
+    await old.ensureConnected(true);
+    const spawned = await old.spawn({
+      id: "from-old",
+      command: ["/bin/sh", "-c", 'echo old-build; while read l; do echo "echo:$l"; done'],
+      cwd: root,
+      env: ENV,
+      cols: 80,
+      rows: 24,
+    });
+    await waitFor(() => text(old, "from-old").includes("old-build"), "old terminal output");
+    old.close();
+
+    // A daemon that died without cleaning up must not get in the way.
+    const deadPaths = daemonPaths(dir, "dead");
+    await Bun.write(deadPaths.infoPath, JSON.stringify({ pid: 2 ** 22 + 12345, token: "x", socketPath: deadPaths.socketPath }));
+
+    const options = { dir, build: "new", scriptPath: SCRIPT, idleExitMs: 200, onDisconnect: "keep" as const };
+    const manager = new PtyManager();
+    manager.setDaemonBackend(new DaemonBackend(options), options);
+    try {
+      expect(await manager.adoptRunningTerminals()).toEqual(["from-old"]);
+      expect(existsSync(deadPaths.infoPath)).toBeFalse();
+      expect(manager.isRunning("from-old")).toBeTrue();
+      expect(manager.getPid("from-old")).toBe(spawned.pid!);
+      expect(await manager.syncAdopted("from-old")).toMatchObject({ truncated: false });
+      expect(new TextDecoder().decode(manager.getBufferedOutput("from-old")!.data)).toContain("old-build");
+
+      manager.write("from-old", "ping\n");
+      await waitFor(
+        () => new TextDecoder().decode(manager.getBufferedOutput("from-old")!.data).includes("echo:ping"),
+        "input reaches the old daemon",
+      );
+
+      const created = await manager.create({ id: "from-new", command: ["/bin/cat"], cwd: root, cols: 80, rows: 24 });
+      expect(created.success).toBeTrue();
+      expect(existsSync(daemonPaths(dir, "new").infoPath)).toBeTrue();
+      // Same id cannot be started again while the old daemon still runs it.
+      const dup = await manager.create({ id: "from-old", command: ["/bin/cat"], cwd: root, cols: 80, rows: 24 });
+      expect(dup.success).toBeFalse();
+    } finally {
+      expect(await manager.stopAll()).toBe(0);
+      manager.detach();
+    }
+    await waitFor(() => !isPidAlive(spawned.pid!), "old terminal stopped by stopAll");
   });
 
   test("falls back to an in-process terminal when no daemon can be started", async () => {

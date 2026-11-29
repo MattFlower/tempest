@@ -18,7 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Terminals and agents now keep running when Tempest quits, crashes or is updated. They are hosted by `tempest-ptyd`, a small background process Tempest starts on demand, and the next launch reattaches each restored tab to the same running process and replays the output it missed, instead of repainting saved scrollback and resuming the agent by session id. A tab whose terminal is gone (reboot, daemon stopped) is restored the way it always was. Set `"sessionsOnQuit": "stop"` in `config.json` to stop every session on quit as before. Dev and installed builds use separate daemons (`~/.config/tempest/daemon/<channel>/`), the socket is user-only and token-authenticated, the daemon exits when it has no terminals and no client, and if it cannot start, terminals run in-process exactly as before (`TEMPEST_NO_DAEMON=1` forces that). `bun scripts/pty-bench.ts` compares throughput and keystroke latency between the two paths.
-  - Not yet carried across a relaunch: a surviving agent's Tempest MCP tools and its agent-control parent/inbox state, and activity changes that happened while Tempest was closed.
+  - A session that keeps running keeps everything it was given at start. Its hooks report to the daemon, which records them while Tempest is closed, so activity dots are correct on relaunch. Its Tempest MCP address and token stay valid: while Tempest is closed a tool call returns an ordinary "Tempest is not running" tool error at once, and works again after relaunch with no reconnect. Its agent-control state (kind, parent and sender links, inbox, queued messages) is restored, so `tempest agent list|read|send|wait` and the MCP agent tools work on it; messages queued before the quit are delivered once it is idle.
+  - The `tempest` CLI run from a surviving terminal while Tempest is closed fails immediately with "Could not connect to Tempest control API".
+  - After an app update, sessions held by the previous version's daemon are reattached as usual; that daemon exits when its last session ends. Nothing is stopped by an update.
 
 ### Removed
 

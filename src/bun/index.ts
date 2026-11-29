@@ -21,7 +21,9 @@ import { WorkspaceManager } from "./workspace-manager";
 import { filterSessionStateForKnownWorkspaces, SessionStateManager } from "./session-state-manager";
 import { ScrollbackStore } from "./scrollback-store";
 import { workspacePathForHookCwd } from "./hooks/hook-cwd";
-import { HookEventListener } from "./hooks/hook-event-listener";
+import { HookEventListener, normalizeHookPayload } from "./hooks/hook-event-listener";
+import type { HookEvent } from "../shared/ipc-types";
+import type { PersistedTerminalRecord } from "./control/control-service";
 import { HookSettingsBuilder } from "./hooks/hook-settings-builder";
 import { cleanupStaleAntigravityInjectionDirs } from "./hooks/antigravity-hook-config";
 import { SessionActivityTracker } from "./hooks/session-activity-tracker";
@@ -130,16 +132,15 @@ const ptyManager = new PtyManager();
 try {
   const daemonScript = process.env.TEMPEST_NO_DAEMON === "1" ? null : resolveDaemonScriptPath();
   if (daemonScript) {
-    ptyManager.setDaemonBackend(
-      new DaemonBackend({
-        dir: daemonDir(TEMPEST_DIR, BuildConfig.getSync().channel),
-        build: computeDaemonBuild(daemonScript),
-        scriptPath: daemonScript,
-        // Terminals outlive the app. Whether a normal quit stops them is
-        // decided in shutdown() from the `sessionsOnQuit` setting.
-        onDisconnect: "keep",
-      }),
-    );
+    const daemonOptions = {
+      dir: daemonDir(TEMPEST_DIR, BuildConfig.getSync().channel),
+      build: computeDaemonBuild(daemonScript),
+      scriptPath: daemonScript,
+      // Terminals outlive the app. Whether a normal quit stops them is
+      // decided in shutdown() from the `sessionsOnQuit` setting.
+      onDisconnect: "keep" as const,
+    };
+    ptyManager.setDaemonBackend(new DaemonBackend(daemonOptions), daemonOptions);
   } else {
     console.log("[main] tempest-ptyd disabled or not bundled; terminals run in-process");
   }
@@ -149,10 +150,28 @@ try {
 // Terminals a previous run of the app left running. Resolved before the
 // webview is given its restored layout, so live tabs reattach instead of
 // starting a second copy of the agent.
+// Hook events can arrive (as a replay of what happened while Tempest was
+// closed) before the workspace list they are matched against has loaded.
+// They are held here until the hook handler is installed.
+let hookSink: ((payload: string, replayed: boolean) => void) | null = null;
+const heldHookPayloads: Array<{ payload: string; replayed: boolean }> = [];
+ptyManager.onHook((payload, replayed) => {
+  if (hookSink) hookSink(payload, replayed);
+  else heldHookPayloads.push({ payload, replayed });
+});
+let markHooksCaughtUp!: () => void;
+/** Resolves once hook events from before this launch have been applied. */
+const hooksCaughtUp = new Promise<void>((resolve) => (markHooksCaughtUp = resolve));
+// Never let a startup failure leave callers waiting on this.
+setTimeout(() => markHooksCaughtUp(), 10_000);
+
 const adoptedTerminals: Promise<string[]> = ptyManager
   .adoptRunningTerminals()
-  .then((ids) => {
+  .then(async (ids) => {
     if (ids.length > 0) console.log(`[main] Found ${ids.length} terminal(s) still running`);
+    // Have this build's daemon up before any agent command line is built, so
+    // agents are given its hook socket rather than the app's.
+    await ptyManager.startDaemon();
     return ids;
   })
   .catch((err) => {
@@ -187,7 +206,11 @@ const scheduledWorkManager = new ScheduledWorkManager(
     } catch { /* webview not ready yet */ }
   },
 );
-const hookListener = new HookEventListener(HookSettingsBuilder.socketPath);
+// The app's own hook socket serves in-process terminals. Daemon-hosted
+// agents report to the daemon's socket, which keeps accepting (and keeps a
+// journal) while the app is closed.
+const hookListener = new HookEventListener(HookSettingsBuilder.appSocketPath);
+HookSettingsBuilder.socketPathProvider = () => ptyManager.daemonHookSocketPath();
 const mcpServer = new McpHttpServer({
   // Consult workspaceManager at request time so settings toggles take effect
   // immediately (next tools/list call) without restarting the MCP server.
@@ -347,6 +370,20 @@ try {
   console.error("[control] Failed to install CLI shim:", err);
 }
 
+/**
+ * The MCP address and master token new agents are given. With tempest-ptyd
+ * this is the daemon's front door, which keeps the same port and tokens for
+ * as long as the agent lives and forwards to whichever app is running.
+ * Without it, agents talk to this app's MCP server directly, as before.
+ */
+function mcpConnectionForAgents(): { port: number; token: string } | null {
+  const viaDaemon = ptyManager.daemonMcpEndpoint();
+  if (viaDaemon) return { port: viaDaemon.port, token: viaDaemon.secret };
+  return mcpServer.getPort() > 0 && mcpServer.getToken()
+    ? { port: mcpServer.getPort(), token: mcpServer.getToken() }
+    : null;
+}
+
 let controlInfoPath: string | null = null;
 const controlService = new ControlService({
   workspaceManager,
@@ -355,10 +392,7 @@ const controlService = new ControlService({
   sessionStateManager,
   activityTracker,
   scrollbackCache,
-  getMcpConnection: () =>
-    mcpServer.getPort() > 0 && mcpServer.getToken()
-      ? { port: mcpServer.getPort(), token: mcpServer.getToken() }
-      : null,
+  getMcpConnection: () => mcpConnectionForAgents(),
   openTerminalTab: (payload) => {
     attentionManager.registerTerminal({
       terminalId: payload.tab.terminalId,
@@ -383,6 +417,9 @@ const controlService = new ControlService({
     }
   },
   getControlInfoPath: () => controlInfoPath,
+  // Kept with the terminal in tempest-ptyd, so it lasts exactly as long as
+  // the agent does and is handed back after an app restart.
+  persistTerminalRecord: (terminalId, record) => ptyManager.setTerminalMeta(terminalId, record),
 });
 const controlServer = new ControlHttpServer(controlService);
 controlInfoPath = controlServer.getInfoFilePath();
@@ -958,8 +995,8 @@ const rpc: any = (BrowserView.defineRPC as any)({
       buildClaudeCommand: async (params: any) => {
         const res = await sessionManager.buildClaudeCommand({
           ...params,
-          mcpPort: mcpServer.getPort(),
-          mcpToken: mcpServer.getToken(),
+          mcpPort: mcpConnectionForAgents()?.port,
+          mcpToken: mcpConnectionForAgents()?.token,
         });
         if (params.terminalId && res.hooksActive !== undefined) {
           hooksActiveByTerminal.set(params.terminalId, res.hooksActive);
@@ -978,8 +1015,8 @@ const rpc: any = (BrowserView.defineRPC as any)({
       buildCodexCommand: async (params: any) => {
         const res = await sessionManager.buildCodexCommand({
           ...params,
-          mcpPort: mcpServer.getPort(),
-          mcpToken: mcpServer.getToken(),
+          mcpPort: mcpConnectionForAgents()?.port,
+          mcpToken: mcpConnectionForAgents()?.token,
         });
         if (params.terminalId && res.hooksActive !== undefined) {
           hooksActiveByTerminal.set(params.terminalId, res.hooksActive);
@@ -997,8 +1034,8 @@ const rpc: any = (BrowserView.defineRPC as any)({
       buildAntigravityCommand: async (params: any) => {
         const res = await sessionManager.buildAntigravityCommand({
           ...params,
-          mcpPort: mcpServer.getPort(),
-          mcpToken: mcpServer.getToken(),
+          mcpPort: mcpConnectionForAgents()?.port,
+          mcpToken: mcpConnectionForAgents()?.token,
         });
         if (params.terminalId && res.hooksActive !== undefined) {
           hooksActiveByTerminal.set(params.terminalId, res.hooksActive);
@@ -1338,7 +1375,10 @@ const rpc: any = (BrowserView.defineRPC as any)({
       },
 
       // --- Activity State ---
-      getActivityState: () => {
+      getActivityState: async () => {
+        // Wait for anything agents did while Tempest was closed, so the
+        // first answer is already correct for sessions that kept running.
+        await hooksCaughtUp;
         activityTracker.cleanStale();
         return activityTracker.allCWDStates();
       },
@@ -2567,8 +2607,10 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
   await ensureWorkspaceManagerInitialized();
   await scheduledWorkManager.start();
 
-  try {
-    hookListener.start((event) => {
+  // `replayed` is true for events an agent fired while Tempest was closed;
+  // tempest-ptyd kept them and hands them over on reconnect. They update
+  // state exactly like live events but are not forwarded as fresh activity.
+  const handleHookEvent = (event: HookEvent, replayed: boolean): void => {
       // Pi session discovery: the Tempest-owned Pi extension fires this
       // event on session_start with transcriptPath = the .jsonl session
       // file. We resolve the terminalId from Pi's PID and route the path
@@ -2612,9 +2654,11 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
       }
 
       activityTracker.handleEvent(event);
-      try {
-        win.webview.rpc.send.hookEvent(event);
-      } catch { /* webview not ready yet */ }
+      if (!replayed) {
+        try {
+          win.webview.rpc.send.hookEvent(event);
+        } catch { /* webview not ready yet */ }
+      }
 
       // Push aggregated activity state for the workspace this event belongs to
       if (event.cwd) {
@@ -2628,10 +2672,30 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
           });
         } catch { /* webview not ready yet */ }
       }
-    });
+  };
+
+  try {
+    hookListener.start((event) => handleHookEvent(event, false));
   } catch (err) {
     console.error("[main] HookEventListener start failed:", err);
   }
+
+  // Daemon-hosted agents: apply what was held during startup, then go live.
+  await adoptedTerminals;
+  // Sessions that outlived the last quit get their agent-control state back
+  // (kind, parent and sender links, inbox, queued messages).
+  for (const { id, meta } of ptyManager.adoptedTerminalMeta()) {
+    controlService.restoreTerminalRecord(id, meta as PersistedTerminalRecord);
+  }
+  hookSink = (payload, replayed) => {
+    try {
+      handleHookEvent(normalizeHookPayload(JSON.parse(payload)), replayed);
+    } catch {
+      // Ignore malformed messages
+    }
+  };
+  for (const held of heldHookPayloads.splice(0)) hookSink(held.payload, held.replayed);
+  markHooksCaughtUp();
 
   // Start MCP HTTP server for preview + agent-control tools
   try {
@@ -2673,6 +2737,8 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
       } catch { /* webview not ready */ }
     };
     mcpServer.start();
+    // Daemon-hosted agents reach this server through the daemon's front door.
+    ptyManager.setMcpUpstream(mcpServer.getPort(), mcpServer.getToken());
   } catch (err) {
     console.error("[main] McpHttpServer start failed:", err);
   }

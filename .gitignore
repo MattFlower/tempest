@@ -37,6 +37,9 @@ src/views/main/styles/tailwind.css
 # generated CLI bundle (copied into app bundle by electrobun)
 src/cli/dist
 
+# generated native macOS attention helper (copied into app bundle by electrobun)
+src/bun/native/dist
+
 # caches
 .eslintcache
 .cache

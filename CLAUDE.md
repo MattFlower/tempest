@@ -50,7 +50,7 @@ Tempest supports four terminal-hosted coding agents. Their integration depth dif
 | AI Context in VCS (edits for a file) | Yes | Yes | Yes | Yes |
 | Per-session MCP tool injection (`show_webpage`, `show_mermaid_diagram`, `show_markdown`, plus agent-control tools) | Yes (`--mcp-config`, `0600` file) | — | Yes (`-c mcp_servers.tempest=…`, token via `TEMPEST_MCP_TOKEN` env, `tool_timeout_sec=360`) | Yes (`.agents/mcp_config.json` in a per-tab `--add-dir` directory) |
 | Plan mode | Yes (`--permission-mode plan`) | — | **No** | — (agy has `--mode plan`; not wired) |
-| Activity dots (Working / NeedsInput / Idle) | Yes, via hook events | Partial, via Pi extension | Yes, via hook events (`-c hooks=…`) | Working / Idle via hook events (`.agents/hooks.json` in an `--add-dir` directory) |
+| Activity dots (NeedsInput / DoneUnseen / Working / Idle) | Yes, via hook events | Partial, via Pi extension (OSC 9/99 passthrough only) | Yes, via hook events (`-c hooks=…`) | Working / DoneUnseen / Idle via hook events (`.agents/hooks.json` in an `--add-dir` directory) |
 | Permission-prompt integration | Yes | — | NeedsInput dot only (`PermissionRequest` hook) | — (agy has no permission hook) |
 | Keychain env vars | — | Yes (`piEnvVarNames`) | Yes (`codexEnvVarNames`) | Yes (`antigravityEnvVarNames`) |
 | Subscription quotas (footer widget) | Yes (OAuth usage API) | — | Yes (`codex app-server` `account/rateLimits/read`) | Yes (`agy --print "/usage" --output-format json`) |
@@ -71,7 +71,7 @@ Same-user local processes with access to the `0600` discovery file (including sh
 
 ## Build
 
-`bun run dev` builds the Tailwind CSS, then runs `bun x electrobun dev`. Requires Bun >= 1.4.5. `bun run typecheck` and `bun test` should both pass before committing.
+`bun run dev` builds Tailwind CSS, the bundled `tempest` CLI, and the small macOS Objective-C attention helper dylib (`src/bun/native/macos-attention.m` → `src/bun/native/dist/libtempest-macos-attention.dylib`, providing clickable `UNUserNotificationCenter` notifications, Dock badge, and `NSSound` on top of Electrobun 2.x), then runs `bun x electrobun dev`. Requires Bun >= 1.4.5 and Xcode Command Line Tools (`clang`). `bun run typecheck` and `bun test` should both pass before committing.
 
 ## Changelog
 

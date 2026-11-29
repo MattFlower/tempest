@@ -20,6 +20,8 @@ import {
   focusPreviousPane,
   toggleMaximize,
   resetRatios,
+  goToNextWaitingAgent,
+  toggleSilenceNotifications,
 } from "../state/actions";
 
 export type CommandCategory =
@@ -109,12 +111,13 @@ function toggleViewModeForCurrentWorkspace(mode: ViewMode) {
 // view rather than letting activateSidebarView toggle the sidebar off.
 function showSidebarView(view: SidebarView) {
   const state = useStore.getState();
-  const { progressViewActive, selectedWorkspacePath, workspaceViewMode, setViewMode, setProgressViewActive, setActiveSidebarView, sidebarVisible, toggleSidebar, activateSidebarView } = state;
+  const { progressViewActive, scheduledWorkViewActive, selectedWorkspacePath, workspaceViewMode, setViewMode, setProgressViewActive, setScheduledWorkViewActive, setActiveSidebarView, sidebarVisible, toggleSidebar, activateSidebarView } = state;
   const currentMode = selectedWorkspacePath
     ? (workspaceViewMode[selectedWorkspacePath] ?? ViewMode.Terminal)
     : ViewMode.Terminal;
-  const forceShow = progressViewActive || (!!selectedWorkspacePath && currentMode !== ViewMode.Terminal);
+  const forceShow = progressViewActive || scheduledWorkViewActive || (!!selectedWorkspacePath && currentMode !== ViewMode.Terminal);
   if (progressViewActive) setProgressViewActive(false);
+  if (scheduledWorkViewActive) setScheduledWorkViewActive(false);
   if (selectedWorkspacePath && currentMode !== ViewMode.Terminal) {
     setViewMode(selectedWorkspacePath, ViewMode.Terminal);
   }
@@ -293,6 +296,29 @@ export const COMMANDS: Command[] = [
     category: "view",
     defaultKeybinding: "cmd+2",
     run: () => showSidebarView("files"),
+  },
+  {
+    id: "sidebar.attention",
+    label: "Show Attention List",
+    category: "view",
+    run: () => showSidebarView("attention"),
+  },
+  {
+    id: "attention.next",
+    label: "Go to Next Agent Needing Attention",
+    category: "view",
+    defaultKeybinding: "cmd+shift+a",
+    run: () => {
+      goToNextWaitingAgent();
+    },
+  },
+  {
+    id: "notifications.toggle-silence",
+    label: "Toggle Silence All Notifications",
+    category: "app",
+    run: () => {
+      void toggleSilenceNotifications();
+    },
   },
   {
     id: "toggle-progress-view",

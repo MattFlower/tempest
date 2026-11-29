@@ -69,7 +69,15 @@ export class SessionStateManager {
   private readonly stateFilePath: string;
   private state: SessionState | null = null;
   private dirty = false;
+  private mutationVersion = 0;
+  private flushedVersion = 0;
+  private flushInFlight: Promise<void> | null = null;
   private autoSaveTimer?: ReturnType<typeof setInterval>;
+
+  private markDirty(): void {
+    this.mutationVersion++;
+    this.dirty = true;
+  }
 
   constructor(stateDir?: string) {
     const dir = stateDir ?? TEMPEST_DIR;
@@ -132,7 +140,7 @@ export class SessionStateManager {
 
       this.state = state;
       if (cleaned) {
-        this.dirty = true;
+        this.markDirty();
       }
       return state;
     } catch (err) {
@@ -148,7 +156,7 @@ export class SessionStateManager {
   setSelectedWorkspacePath(path: string): void {
     this.ensureState();
     this.state!.selectedWorkspacePath = path;
-    this.dirty = true;
+    this.markDirty();
   }
 
   savePaneState(workspacePath: string, paneTree: PaneNodeState): void {
@@ -160,7 +168,7 @@ export class SessionStateManager {
       prState: existing?.prState,
     };
     this.state!.savedAt = new Date().toISOString();
-    this.dirty = true;
+    this.markDirty();
   }
 
   savePRState(workspacePath: string, prState: OpenPRState | null): void {
@@ -169,7 +177,7 @@ export class SessionStateManager {
     if (existing) {
       existing.prState = prState ?? undefined;
     }
-    this.dirty = true;
+    this.markDirty();
   }
 
   getPRState(workspacePath: string): OpenPRState | null {
@@ -184,7 +192,7 @@ export class SessionStateManager {
     const next = [filePath, ...previous.filter((p) => p !== filePath)].slice(0, RECENT_FILES_LIMIT);
     map[workspacePath] = next;
     this.state!.recentFilesByWorkspace = map;
-    this.dirty = true;
+    this.markDirty();
   }
 
   getRecentFiles(workspacePath: string): string[] {
@@ -212,7 +220,7 @@ export class SessionStateManager {
   saveFileTreeState(fileTree: FileTreeSessionState): void {
     this.ensureState();
     this.state!.fileTree = fileTree;
-    this.dirty = true;
+    this.markDirty();
   }
 
   getFileTreeState(): FileTreeSessionState | null {
@@ -230,7 +238,7 @@ export class SessionStateManager {
       current.delete(repoId);
     }
     this.state!.collapsedRepoIds = Array.from(current);
-    this.dirty = true;
+    this.markDirty();
   }
 
   setWorkspaceHidden(workspacePath: string, hidden: boolean): void {
@@ -244,7 +252,7 @@ export class SessionStateManager {
       current.delete(workspacePath);
     }
     this.state!.hiddenWorkspacePaths = Array.from(current);
-    this.dirty = true;
+    this.markDirty();
   }
 
   /**
@@ -300,7 +308,41 @@ export class SessionStateManager {
     for (const ws of Object.values(this.state.workspaces)) {
       enrichNode(ws.paneTree);
     }
-    this.dirty = true;
+    this.markDirty();
+  }
+
+  /**
+   * Stamp `unseenDone` on terminal tabs across all stored pane trees so
+   * "done, not yet seen" markers survive an app restart accurately.
+   */
+  updateUnseenDone(unseenTerminalIds: ReadonlySet<string>): boolean {
+    if (!this.state) return false;
+
+    let changed = false;
+    const walk = (node: any): void => {
+      if (!node) return;
+      if (node.type === "leaf" && node.pane?.tabs) {
+        for (const tab of node.pane.tabs) {
+          if (!tab.terminalId) continue;
+          const shouldBeUnseen = unseenTerminalIds.has(tab.terminalId);
+          if (shouldBeUnseen && !tab.unseenDone) {
+            tab.unseenDone = true;
+            changed = true;
+          } else if (!shouldBeUnseen && tab.unseenDone) {
+            delete tab.unseenDone;
+            changed = true;
+          }
+        }
+      } else if (node.type === "split" && node.children) {
+        for (const child of node.children) walk(child);
+      }
+    };
+
+    for (const ws of Object.values(this.state.workspaces)) {
+      walk(ws.paneTree);
+    }
+    if (changed) this.markDirty();
+    return changed;
   }
 
   /**
@@ -336,7 +378,7 @@ export class SessionStateManager {
       walk(ws.paneTree);
     }
 
-    if (found) this.dirty = true;
+    if (found) this.markDirty();
     return out;
   }
 
@@ -382,7 +424,7 @@ export class SessionStateManager {
       );
     }
 
-    this.dirty = true;
+    this.markDirty();
   }
 
   private ensureState(): void {
@@ -408,20 +450,39 @@ export class SessionStateManager {
   }
 
   async flush(): Promise<void> {
+    while (this.flushInFlight) {
+      await this.flushInFlight;
+      if (!this.dirty) return;
+    }
     if (!this.dirty || !this.state) return;
 
+    const run = async (): Promise<void> => {
+      while (this.dirty && this.state) {
+        const targetVersion = this.mutationVersion;
+        const serialized = JSON.stringify(this.state, null, 2);
+        try {
+          const dir = join(this.stateFilePath, "..");
+          mkdirSync(dir, { recursive: true });
+          await Bun.write(this.stateFilePath, serialized);
+          this.flushedVersion = targetVersion;
+          this.dirty = this.mutationVersion > this.flushedVersion;
+        } catch (err) {
+          // Keep dirty=true so a later flush can retry persisting state.
+          this.markDirty();
+          console.log(`[SessionStateManager] Auto-save failed: ${err}`);
+          break;
+        }
+      }
+    };
+
+    const promise = run();
+    this.flushInFlight = promise;
     try {
-      const dir = join(this.stateFilePath, "..");
-      mkdirSync(dir, { recursive: true });
-      await Bun.write(
-        this.stateFilePath,
-        JSON.stringify(this.state, null, 2),
-      );
-      this.dirty = false;
-    } catch (err) {
-      // Keep dirty=true so a later flush can retry persisting state.
-      this.dirty = true;
-      console.log(`[SessionStateManager] Auto-save failed: ${err}`);
+      await promise;
+    } finally {
+      if (this.flushInFlight === promise) {
+        this.flushInFlight = null;
+      }
     }
   }
 

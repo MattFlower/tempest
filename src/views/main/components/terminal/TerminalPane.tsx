@@ -108,6 +108,18 @@ export function TerminalPane({
       updateTabCwdByTerminalId(terminalId, newCwd);
     };
 
+    // Route OSC 9 / OSC 99 through backend AttentionManager so hook-monitored
+    // agents never double-notify while plain shells / Pi / hookless tabs pass through.
+    instance.onOscNotification = (title, body) => {
+      api.terminalOscNotification({
+        terminalId,
+        workspacePath: workspacePathRef.current ?? cwdRef.current,
+        tabKind: tabKindRef.current,
+        title,
+        body,
+      });
+    };
+
     // Restore saved scrollback before PTY starts
     const savedScrollback = scrollbackContentRef.current;
     if (savedScrollback) {

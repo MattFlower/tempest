@@ -1,4 +1,5 @@
 import { ActivityState, PaneTabKind, ProgressState } from "../../../../shared/ipc-types";
+import type { AgentAttentionState } from "../../../../shared/attention-types";
 import type { PaneTab } from "../../models/pane-node";
 import { selectTab, closeTab } from "../../state/actions";
 import { useStore } from "../../state/store";
@@ -12,8 +13,12 @@ export interface TabDragData {
 
 export const TAB_DRAG_MIME = "application/x-tempest-tab";
 
-function activityColor(tab: PaneTab): string {
+function activityColor(tab: PaneTab, attention?: AgentAttentionState): string {
   if (!tab.isAlive) return "bg-[var(--ctp-yellow)]";
+  if (attention === "needs_input") return "bg-[var(--ctp-red)]";
+  if (attention === "done_unseen") return "bg-[var(--ctp-blue)]";
+  if (attention === "working") return "bg-[var(--ctp-green)]";
+  if (attention === "idle") return "bg-[var(--ctp-overlay0)]";
   switch (tab.activityState) {
     case ActivityState.Working:
       return "bg-[var(--ctp-green)]";
@@ -35,6 +40,10 @@ interface TabButtonProps {
 }
 
 export function TabButton({ tab, paneId, isSelected }: TabButtonProps) {
+  const attention = useStore((s) =>
+    tab.terminalId ? s.attentionByTerminalId[tab.terminalId]?.state : undefined,
+  );
+  const isWaiting = attention === "needs_input" || attention === "done_unseen";
   const handleDragStart = (e: React.DragEvent) => {
     const data: TabDragData = {
       tabId: tab.id,
@@ -89,9 +98,22 @@ export function TabButton({ tab, paneId, isSelected }: TabButtonProps) {
       onClick={handleSelect}
     >
       {/* Activity indicator dot */}
-      <div className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${activityColor(tab)}`} />
+      <div
+        className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${activityColor(tab, attention)} ${
+          attention === "needs_input" ? "animate-pulse" : ""
+        }`}
+        title={
+          attention === "needs_input"
+            ? "Needs input"
+            : attention === "done_unseen"
+              ? "Done (unseen)"
+              : attention === "working"
+                ? "Working"
+                : undefined
+        }
+      />
 
-      <span className="truncate">{tab.label}</span>
+      <span className={`truncate ${isWaiting ? "font-semibold" : ""}`}>{tab.label}</span>
 
       {/* Close button — visible on hover, macOS-style */}
       <button

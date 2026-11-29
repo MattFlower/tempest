@@ -3,8 +3,13 @@
 // store and transform the pane tree using immutable helpers.
 // ============================================================
 
-import { PaneTabKind, ProgressState, type HistoryProviderId } from "../../../shared/ipc-types";
+import { PaneTabKind, ProgressState, ViewMode, type HistoryProviderId } from "../../../shared/ipc-types";
 import { isImageFile } from "../../../shared/file-types";
+import {
+  buildAttentionList,
+  getFocusedTerminalId,
+  pickNextWaitingAgent,
+} from "./attention-helpers";
 import {
   type PaneNode,
   type Pane,
@@ -25,7 +30,7 @@ import { createDefaultWorkspacePaneTree } from "../models/default-pane";
 import { useStore } from "./store";
 import { api } from "./rpc-client";
 import { queueTerminalInput } from "./pending-terminal-input";
-import { markTerminalMoving } from "./terminal-registry";
+import { markTerminalMoving, getTerminalInstance } from "./terminal-registry";
 
 // --- Helpers ---
 
@@ -53,8 +58,14 @@ function findWorkspaceWithTerminal(
 }
 
 function commitTree(workspacePath: string, tree: PaneNode) {
-  useStore.getState().setPaneTree(workspacePath, tree);
-  api.notifyPaneTreeChanged(workspacePath, toNodeState(tree));
+  const state = useStore.getState();
+  state.setPaneTree(workspacePath, tree);
+  api.notifyPaneTreeChanged(
+    workspacePath,
+    toNodeState(tree),
+    false,
+    workspacePath !== state.selectedWorkspacePath,
+  );
 }
 
 // --- Tab Actions ---
@@ -743,4 +754,150 @@ export function askClaudeAboutSelection(selectedText: string, filePath: string, 
   if (targetPaneId) {
     addTab(targetPaneId, newTab);
   }
+}
+
+// --- Agent Attention Navigation & Notification Toggles ---
+
+/**
+ * Jump directly to an agent's workspace, pane, and tab (e.g., from a clicked
+ * macOS notification, the Attention sidebar, or "Go to Next Waiting Agent").
+ * Clears Progress/ScheduledWork overlays, switches to Terminal view, unmaximizes
+ * if another pane was maximized, selects the tab, focuses the terminal, and
+ * clears done_unseen.
+ */
+export function focusAgentTab(workspacePath: string, terminalId: string): boolean {
+  const store = useStore.getState();
+
+  // Validate and locate the target tab BEFORE mutating any UI state so clicks
+  // on stale/closed notifications never select a nonexistent workspace.
+  let resolvedWorkspacePath: string | null = null;
+  let targetPaneId: string | null = null;
+  let targetTabId: string | null = null;
+
+  const findInTree = (wsPath: string, tree: PaneNode): boolean => {
+    for (const pane of allPanes(tree)) {
+      const tab = pane.tabs.find((t) => t.terminalId === terminalId);
+      if (tab) {
+        resolvedWorkspacePath = wsPath;
+        targetPaneId = pane.id;
+        targetTabId = tab.id;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const preferredTree = workspacePath ? store.paneTrees[workspacePath] : undefined;
+  if (preferredTree) {
+    findInTree(workspacePath, preferredTree);
+  }
+  if (!resolvedWorkspacePath) {
+    for (const [wsPath, tree] of Object.entries(store.paneTrees)) {
+      if (wsPath === workspacePath) continue;
+      if (findInTree(wsPath, tree)) break;
+    }
+  }
+
+  if (!resolvedWorkspacePath) {
+    // Tab no longer exists; fall back to the workspace only if it still exists.
+    const workspaceExists =
+      Boolean(workspacePath && store.paneTrees[workspacePath]) ||
+      Object.values(store.workspacesByRepo).some((list) =>
+        list.some((w) => w.path === workspacePath),
+      );
+    if (!workspaceExists) return false;
+    resolvedWorkspacePath = workspacePath;
+  }
+
+  if (store.progressViewActive) store.setProgressViewActive(false);
+  if (store.scheduledWorkViewActive) store.setScheduledWorkViewActive(false);
+
+  if (store.selectedWorkspacePath !== resolvedWorkspacePath) {
+    store.selectWorkspace(resolvedWorkspacePath);
+  }
+  store.setViewMode(resolvedWorkspacePath, ViewMode.Terminal);
+
+  const tree = useStore.getState().paneTrees[resolvedWorkspacePath];
+  if (tree && targetPaneId && targetTabId) {
+    const pane = findPane(tree, targetPaneId);
+    if (pane) {
+      if (pane.selectedTabId !== targetTabId) {
+        const newTree = updatingPane(tree, pane.id, (p) => ({
+          ...p,
+          selectedTabId: targetTabId!,
+        }));
+        commitTree(resolvedWorkspacePath, newTree);
+      }
+      const latest = useStore.getState();
+      if (latest.maximizedPaneId && latest.maximizedPaneId !== pane.id) {
+        latest.setMaximizedPaneId(null);
+      }
+      latest.setFocusedPaneId(pane.id);
+    }
+  }
+
+  api.markTerminalSeen(terminalId);
+  requestAnimationFrame(() => {
+    getTerminalInstance(terminalId)?.focus();
+  });
+  return true;
+}
+
+/** Cycle through waiting agents (`needs_input`, then `done_unseen`) in priority order. */
+export function goToNextWaitingAgent(): boolean {
+  const s = useStore.getState();
+  const items = buildAttentionList({
+    attentionByTerminalId: s.attentionByTerminalId,
+    paneTrees: s.paneTrees,
+    repos: s.repos,
+    workspacesByRepo: s.workspacesByRepo,
+    mutedWorkspacePaths: s.config?.notifications?.mutedWorkspacePaths ?? [],
+  });
+  const currentTerminalId = getFocusedTerminalId({
+    selectedWorkspacePath: s.selectedWorkspacePath,
+    paneTrees: s.paneTrees,
+    focusedPaneId: s.focusedPaneId,
+  });
+  const next = pickNextWaitingAgent(items, currentTerminalId);
+  if (!next) return false;
+  focusAgentTab(next.workspacePath, next.terminalId);
+  return true;
+}
+
+/** Toggle per-workspace notification mute (persisted in ~/.config/tempest/config.json). */
+export async function toggleWorkspaceMuted(workspacePath: string): Promise<void> {
+  const store = useStore.getState();
+  const currentConfig = store.config ?? (await api.getConfig());
+  const existing = currentConfig.notifications?.mutedWorkspacePaths ?? [];
+  const isMuted = existing.includes(workspacePath);
+  const nextMuted = isMuted
+    ? existing.filter((p: string) => p !== workspacePath)
+    : [...existing, workspacePath];
+
+  const updated = {
+    ...currentConfig,
+    notifications: {
+      ...currentConfig.notifications,
+      mutedWorkspacePaths: nextMuted,
+    },
+  };
+  store.setConfig(updated);
+  await api.saveConfig(updated);
+}
+
+/** Toggle master notification silence in the top toolbar (persisted across restarts). */
+export async function toggleSilenceNotifications(): Promise<void> {
+  const store = useStore.getState();
+  const currentConfig = store.config ?? (await api.getConfig());
+  const nextSilenced = !(currentConfig.notifications?.silenced === true);
+
+  const updated = {
+    ...currentConfig,
+    notifications: {
+      ...currentConfig.notifications,
+      silenced: nextSilenced,
+    },
+  };
+  store.setConfig(updated);
+  await api.saveConfig(updated);
 }

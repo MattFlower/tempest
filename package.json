@@ -7,8 +7,9 @@
   "scripts": {
     "build:css": "bun x @tailwindcss/cli -i src/views/main/styles/tailwind-input.css -o src/views/main/styles/tailwind.css",
     "build:cli": "bun build src/cli/index.ts --target=bun --outfile=src/cli/dist/tempest-cli.js",
-    "dev": "bun run build:css && bun run build:cli && bun x electrobun dev",
-    "build:release": "bun run build:css && bun run build:cli && bun x electrobun build --env=stable",
+    "build:native": "mkdir -p src/bun/native/dist && clang -shared -fobjc-arc -mmacosx-version-min=13.0 -O2 -framework Cocoa -framework UserNotifications src/bun/native/macos-attention.m -o src/bun/native/dist/libtempest-macos-attention.dylib",
+    "dev": "bun run build:css && bun run build:cli && bun run build:native && bun x electrobun dev",
+    "build:release": "bun run build:css && bun run build:cli && bun run build:native && bun x electrobun build --env=stable",
     "test": "bun test",
     "typecheck": "bun x electrobun sync && tsc --noEmit"
   },

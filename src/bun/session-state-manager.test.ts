@@ -280,4 +280,73 @@ describe("SessionStateManager repo collapse persistence", () => {
     await manager.flush();
     expect((manager as any).dirty).toBe(true);
   });
+
+  it("persists and clears unseenDone markers across flush and reload", async () => {
+    const wsPath = join(tmpRoot, "ws-unseen");
+    mkdirSync(wsPath, { recursive: true });
+
+    const first = new SessionStateManager(tmpRoot);
+    first.savePaneState(wsPath, {
+      type: "leaf",
+      pane: {
+        tabs: [
+          { terminalId: "term-a", kind: "claude", label: "Claude" },
+          { terminalId: "term-b", kind: "codex", label: "Codex" },
+        ],
+        selectedTabIndex: 0,
+      },
+    } as any);
+
+    expect(first.updateUnseenDone(new Set(["term-a"]))).toBe(true);
+    expect(first.updateUnseenDone(new Set(["term-a"]))).toBe(false); // idempotent
+    await first.flush();
+
+    const second = new SessionStateManager(tmpRoot);
+    const loaded = await second.load();
+    const tabs = (loaded?.workspaces[wsPath]?.paneTree as any)?.pane?.tabs;
+    expect(tabs[0].unseenDone).toBe(true);
+    expect(tabs[1].unseenDone).toBeUndefined();
+
+    expect(second.updateUnseenDone(new Set())).toBe(true);
+    await second.flush();
+
+    const third = new SessionStateManager(tmpRoot);
+    const cleared = await third.load();
+    const clearedTabs = (cleared?.workspaces[wsPath]?.paneTree as any)?.pane?.tabs;
+    expect(clearedTabs[0].unseenDone).toBeUndefined();
+  });
+
+  it("serializes overlapping flushes without losing mutations made mid-write", async () => {
+    const wsPath = join(tmpRoot, "ws-overlap");
+    mkdirSync(wsPath, { recursive: true });
+
+    const mgr = new SessionStateManager(tmpRoot);
+    mgr.savePaneState(wsPath, {
+      type: "leaf",
+      pane: { tabs: [{ terminalId: "t1", kind: "claude", label: "Claude" }], selectedTabIndex: 0 },
+    } as any);
+
+    // Start first flush, mutate state synchronously before it finishes, then flush again
+    const p1 = mgr.flush();
+    mgr.updateUnseenDone(new Set(["t1"]));
+    mgr.setSelectedWorkspacePath(wsPath);
+    const p2 = mgr.flush();
+    await Promise.all([p1, p2]);
+
+    const reloaded = await new SessionStateManager(tmpRoot).load();
+    expect(reloaded?.selectedWorkspacePath).toBe(wsPath);
+    expect((reloaded?.workspaces[wsPath]?.paneTree as any)?.pane?.tabs?.[0]?.unseenDone).toBe(true);
+  });
+
+  it("serializes concurrent flushes safely after a write failure (L4)", async () => {
+    const blockedPath = join(tmpRoot, "blocked-dir");
+    writeFileSync(blockedPath, "not a directory");
+
+    const mgr = new SessionStateManager(blockedPath);
+    mgr.setRepoCollapsed("repo-fail", true);
+
+    await Promise.all([mgr.flush(), mgr.flush(), mgr.flush()]);
+    expect((mgr as any).dirty).toBe(true);
+    expect((mgr as any).flushInFlight).toBeNull();
+  });
 });

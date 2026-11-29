@@ -29,6 +29,8 @@ export interface PaneTab {
   progressValue?: number; // 0-100
   shellCwd?: string; // Current working directory (tracked via OSC 7)
   scrollbackContent?: string; // Transient: saved scrollback for restore on startup
+  /** Persisted/restored "done, not yet seen" marker for coding-agent tabs. */
+  unseenDone?: boolean;
   /** Transient: PTY was already spawned by the Bun backend (CLI/control API); TerminalPane attaches instead of spawning. */
   prestarted?: boolean;
   /** Transient: lets the show_mermaid_diagram MCP handler find an existing pane to reload. */
@@ -115,6 +117,7 @@ export function toNodeState(node: PaneNode): PaneNodeState {
           imageFilePath: tab.imageFilePath,
           diffScope: tab.diffScope,
           shellCwd: tab.shellCwd,
+          unseenDone: tab.unseenDone || undefined,
         })),
         selectedTabIndex: Math.max(
           0,
@@ -165,6 +168,7 @@ export function fromNodeState(state: PaneNodeState): PaneNode {
         // Restore shell CWD and scrollback for session restore
         shellCwd: ts.shellCwd,
         scrollbackContent: ts.scrollbackContent,
+        unseenDone: ts.unseenDone === true ? true : undefined,
       }];
     });
     const selectedTab = tabs[ps.selectedTabIndex] ?? tabs[0];

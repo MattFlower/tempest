@@ -376,6 +376,7 @@ const rpc = (Electroview.defineRPC as any)({
               wsPath,
               paneNode.toNodeState(newTree),
               true,
+              true,
             );
             break;
           }
@@ -523,7 +524,12 @@ const rpc = (Electroview.defineRPC as any)({
             store.setFocusedPaneId(targetPaneId);
           }
 
-          api.notifyPaneTreeChanged(workspacePath, paneNode.toNodeState(newTree));
+          api.notifyPaneTreeChanged(
+            workspacePath,
+            paneNode.toNodeState(newTree),
+            false,
+            !focus,
+          );
         });
       },
       showWebpage: (msg: any) => {
@@ -573,6 +579,21 @@ const rpc = (Electroview.defineRPC as any)({
       agentInboxChanged: (msg: WebviewMessages["agentInboxChanged"]) => {
         import("./store").then(({ useStore }) => {
           useStore.getState().setAgentInboxState(msg);
+        });
+      },
+      attentionStateChanged: (msg: WebviewMessages["attentionStateChanged"]) => {
+        import("./store").then(({ useStore }) => {
+          useStore.getState().setAttentionSnapshot(msg);
+        });
+      },
+      focusAgentTab: (msg: WebviewMessages["focusAgentTab"]) => {
+        import("./actions").then(({ focusAgentTab }) => {
+          focusAgentTab(msg.workspacePath, msg.terminalId);
+        });
+      },
+      windowFocusChanged: (msg: WebviewMessages["windowFocusChanged"]) => {
+        import("./store").then(({ useStore }) => {
+          useStore.getState().setWindowFocused(Boolean(msg.focused));
         });
       },
       menuAction: (msg: any) => {
@@ -704,6 +725,42 @@ export const api = {
 
   showNotification: (title: string, body?: string) =>
     rpcSend.showNotification({ title, body }),
+
+  terminalOscNotification: (params: {
+    terminalId?: string;
+    workspacePath?: string;
+    tabKind?: import("../../../shared/ipc-types").PaneTabKind;
+    title: string;
+    body?: string;
+  }) => rpcSend.terminalOscNotification(params),
+
+  attentionVisibilityChanged: (params: {
+    windowFocused: boolean;
+    visibleTerminalIds: string[];
+  }) => rpcSend.attentionVisibilityChanged(params),
+
+  markTerminalSeen: (terminalId: string) =>
+    rpcSend.markTerminalSeen({ terminalId }),
+
+  markAllSeen: () => rpcSend.markAllSeen(),
+
+  restoreUnseenTerminals: (
+    entries: Array<{
+      terminalId: string;
+      workspacePath: string;
+      tabKind?: import("../../../shared/ipc-types").PaneTabKind;
+      tabLabel?: string;
+    }>,
+  ) => rpcSend.restoreUnseenTerminals({ entries }),
+
+  syncTerminalMetadata: (
+    entries: Array<{
+      terminalId: string;
+      workspacePath: string;
+      tabKind?: import("../../../shared/ipc-types").PaneTabKind;
+      tabLabel?: string;
+    }>,
+  ) => rpcSend.syncTerminalMetadata({ entries }),
 
   // Session commands
   buildClaudeCommand: (params: {
@@ -846,6 +903,15 @@ export const api = {
 
   // Activity state
   getActivityState: () => rpcRequest.getActivityState(),
+  getAttentionState: () => rpcRequest.getAttentionState(),
+  playTestNotificationSound: (soundName?: string) =>
+    rpcRequest.playTestNotificationSound({ soundName }),
+  getNotificationPermissionStatus: () =>
+    rpcRequest.getNotificationPermissionStatus(),
+  openSystemNotificationSettings: () =>
+    rpcRequest.openSystemNotificationSettings(),
+  sendTestNotification: (params?: { playSound?: boolean; soundName?: string }) =>
+    rpcRequest.sendTestNotification(params ?? {}),
 
   // Session state
   loadSessionState: () => rpcRequest.loadSessionState(),
@@ -856,7 +922,7 @@ export const api = {
   setWorkspaceHidden: (workspacePath: string, hidden: boolean) =>
     rpcRequest.setWorkspaceHidden({ workspacePath, hidden }),
   saveFileTreeState: (state: {
-    activeSidebarView?: "workspaces" | "files";
+    activeSidebarView?: import("../../../shared/ipc-types").SidebarView;
     expandedRepoIds?: string[];
     expandedWorkspacePaths?: string[];
     expandedDirs?: string[];
@@ -917,8 +983,13 @@ export const api = {
     }>,
 
   // Pane tree sync
-  notifyPaneTreeChanged: (workspacePath: string, tree: any, flushNow?: boolean) =>
-    rpcSend.paneTreeChanged({ workspacePath, tree, flushNow }),
+  notifyPaneTreeChanged: (
+    workspacePath: string,
+    tree: any,
+    flushNow?: boolean,
+    keepSelectedWorkspace?: boolean,
+  ) =>
+    rpcSend.paneTreeChanged({ workspacePath, tree, flushNow, keepSelectedWorkspace }),
 
   // Terminal scrollback persistence
   sendTerminalScrollbackUpdate: (

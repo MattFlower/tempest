@@ -22,6 +22,7 @@ export enum ProgressState {
 export enum WorkspaceStatus {
   Idle = "idle",
   Working = "working",
+  DoneUnseen = "doneUnseen",
   NeedsInput = "needsInput",
   Exited = "exited",
   Error = "error",
@@ -264,6 +265,8 @@ export interface AppConfig {
   editorSaveActions?: EditorSaveActionsConfig;
   /** Release-build diagnostics for long-running background work. */
   performanceLogging?: PerformanceLoggingConfig;
+  /** Agent attention notifications, sound, Dock badge, and per-workspace mute. */
+  notifications?: import("./attention-types").NotificationsConfig;
 }
 
 // --- Hook Events ---
@@ -437,7 +440,7 @@ export interface DirEntry {
   isIgnored?: boolean;
 }
 
-export type SidebarView = "workspaces" | "files";
+export type SidebarView = "workspaces" | "files" | "attention";
 
 export interface FileTreeSessionState {
   activeSidebarView?: SidebarView;
@@ -499,6 +502,8 @@ export interface PaneTabState {
   diffScope?: DiffScope;
   shellCwd?: string; // Last known CWD for shell terminals (tracked via OSC 7)
   scrollbackContent?: string; // Serialized terminal scrollback for session restore
+  /** Persisted "done, not yet seen" marker for coding-agent tabs across restarts. */
+  unseenDone?: boolean;
 }
 
 // --- Usage Tracking ---

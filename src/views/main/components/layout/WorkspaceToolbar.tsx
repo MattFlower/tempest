@@ -1,5 +1,6 @@
 import { useMemo, useCallback, useState, useEffect } from "react";
-import { PaneTabKind, WorkspaceStatus, ActivityState, VCSType } from "../../../../shared/ipc-types";
+import { PaneTabKind, WorkspaceStatus, VCSType } from "../../../../shared/ipc-types";
+import { effectiveWorkspaceStatus } from "../sidebar/workspaceIndicators";
 import type { CustomScript, OpenPRState, VCSFileEntry } from "../../../../shared/ipc-types";
 import { createTab, createPane, createLeaf, createSplit, toNodeState } from "../../models/pane-node";
 import { useStore } from "../../state/store";
@@ -56,6 +57,7 @@ export function WorkspaceToolbar({ workspacePath }: WorkspaceToolbarProps) {
   const workspacesByRepo = useStore((s) => s.workspacesByRepo);
   const repos = useStore((s) => s.repos);
   const activity = useStore((s) => s.workspaceActivity[workspacePath]);
+  const attention = useStore((s) => s.attentionByWorkspacePath[workspacePath]);
 
   const [showPRReview, setShowPRReview] = useState(false);
   const [prReviewLoading, setPrReviewLoading] = useState(false);
@@ -354,11 +356,12 @@ export function WorkspaceToolbar({ workspacePath }: WorkspaceToolbarProps) {
   );
 
 
-  // Derive effective status (activity overrides workspace.status)
-  let effectiveStatus = workspace?.status ?? WorkspaceStatus.Idle;
-  if (activity === ActivityState.Working) effectiveStatus = WorkspaceStatus.Working;
-  else if (activity === ActivityState.NeedsInput) effectiveStatus = WorkspaceStatus.NeedsInput;
-  else if (activity === ActivityState.Idle) effectiveStatus = WorkspaceStatus.Idle;
+  // Derive effective status (attention/activity overrides workspace.status)
+  const effectiveStatus = effectiveWorkspaceStatus(
+    workspace?.status ?? WorkspaceStatus.Idle,
+    activity,
+    attention,
+  );
 
   const workspaceName = workspace?.name ?? workspacePath.split("/").pop() ?? "Workspace";
 

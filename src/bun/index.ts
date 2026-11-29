@@ -22,6 +22,9 @@ import { HookEventListener } from "./hooks/hook-event-listener";
 import { HookSettingsBuilder } from "./hooks/hook-settings-builder";
 import { cleanupStaleAntigravityInjectionDirs } from "./hooks/antigravity-hook-config";
 import { SessionActivityTracker } from "./hooks/session-activity-tracker";
+import { AttentionManager } from "./attention/attention-manager";
+import { createMacOSAttentionBridge } from "./native/macos-attention";
+import { DEFAULT_NOTIFICATION_SOUND } from "../shared/attention-types";
 import { McpHttpServer } from "./mcp/mcp-http-server";
 import { isAgentControlMcpToolName } from "./mcp/mcp-agent-control-tools";
 
@@ -169,6 +172,73 @@ cleanupStaleAntigravityInjectionDirs().catch((err) =>
 const activityTracker = new SessionActivityTracker();
 /** Last Antigravity conversation id sent to the webview, per terminal. */
 const antigravityConversationByTerminal = new Map<string, string>();
+/** Hook-active flag recorded by build*Command keyed by terminalId for OSC 9/99 deduplication. */
+const hooksActiveByTerminal = new Map<string, boolean>();
+/**
+ * Guards persisting unseenDone into SessionStateManager until the webview has
+ * finished restoring pane trees with fresh terminalIds. Prevents early hook
+ * snapshots from erasing saved unseenDone markers under the previous run's IDs.
+ */
+let sessionStateRestored = false;
+/** Set true once BrowserWindow fires its first native focus/blur event. */
+let nativeFocusEventSeen = false;
+
+const nativeAttentionBridge = createMacOSAttentionBridge(
+  (target) => {
+    try {
+      if (win.isMinimized?.()) win.unminimize?.();
+      win.activate?.();
+      win.webview.rpc.send.focusAgentTab(target);
+    } catch { /* webview not ready yet */ }
+  },
+  (req) => {
+    Utils.showNotification({
+      title: req.title,
+      subtitle: req.subtitle,
+      body: req.body,
+      silent: !req.playDefaultSound,
+    });
+  },
+);
+
+const attentionManager = new AttentionManager({
+  getConfig: () => workspaceManager.getConfig(),
+  findTerminalByPid: (pid) => ptyManager.findTerminalByPid(pid),
+  getWorkspaceName: (wsPath) => workspaceManager.findWorkspaceByPath(wsPath)?.name,
+  getFallbackCwdStates: () => activityTracker.allCWDStates(),
+  onRemoveTrackedPid: (pid) => activityTracker.removeSession(pid),
+  isHooksActiveForTerminal: (terminalId) => hooksActiveByTerminal.get(terminalId) === true,
+  postNotification: (req) => {
+    nativeAttentionBridge.postNotification(req);
+  },
+  removeNotification: (id) => {
+    nativeAttentionBridge.removeNotification(id);
+  },
+  setDockBadge: (label) => {
+    nativeAttentionBridge.setDockBadge(label);
+  },
+  playSound: (soundName) => {
+    nativeAttentionBridge.playSound(soundName);
+  },
+  onSnapshotChanged: (snapshot) => {
+    if (!isShuttingDown && sessionStateRestored) {
+      const unseenIds = new Set<string>();
+      for (const [id, rec] of Object.entries(snapshot.byTerminalId)) {
+        if (rec.state === "done_unseen") unseenIds.add(id);
+      }
+      if (sessionStateManager.updateUnseenDone(unseenIds)) {
+        void sessionStateManager.flush();
+      }
+    }
+    try {
+      win.webview.rpc.send.attentionStateChanged(snapshot);
+    } catch { /* webview not ready yet */ }
+  },
+});
+
+activityTracker.onEvent((event, snapshot) => {
+  attentionManager.handleActivityEvent(event, snapshot);
+});
 
 // --- Stream G: History ---
 const historyStore = new HistoryStore();
@@ -252,6 +322,12 @@ const controlService = new ControlService({
       ? { port: mcpServer.getPort(), token: mcpServer.getToken() }
       : null,
   openTerminalTab: (payload) => {
+    attentionManager.registerTerminal({
+      terminalId: payload.tab.terminalId,
+      workspacePath: payload.workspacePath,
+      tabKind: payload.tab.kind,
+      tabLabel: payload.tab.label,
+    });
     try {
       win.webview.rpc.send.openTerminalTab(payload);
     } catch { /* webview not ready yet */ }
@@ -735,6 +811,12 @@ const rpc: any = (BrowserView.defineRPC as any)({
             workspacePath: params.workspacePath,
             cwd: params.cwd,
           });
+          attentionManager.registerTerminal({
+            terminalId: params.id,
+            workspacePath: params.workspacePath ?? params.cwd,
+            tabKind: params.kind,
+            hooksActive: hooksActiveByTerminal.get(params.id),
+          });
         }
         return res;
       },
@@ -766,8 +848,16 @@ const rpc: any = (BrowserView.defineRPC as any)({
         ptyManager.resize(params.id, params.cols, params.rows);
       },
       killTerminal: (params: any) => {
+        const pid = ptyManager.getPid(params.id);
         ptyManager.kill(params.id);
+        if (pid !== undefined) {
+          activityTracker.removeSession(pid);
+        }
         controlService.handleTerminalClosed(params.id);
+        hooksActiveByTerminal.delete(params.id);
+        if (!isShuttingDown) {
+          attentionManager.handleTerminalExit(params.id);
+        }
         void sessionManager.cleanupSessionArtifacts(params.id);
       },
       // --- Session ID Lookup (PID → Claude session) ---
@@ -803,6 +893,9 @@ const rpc: any = (BrowserView.defineRPC as any)({
           mcpPort: mcpServer.getPort(),
           mcpToken: mcpServer.getToken(),
         });
+        if (params.terminalId && res.hooksActive !== undefined) {
+          hooksActiveByTerminal.set(params.terminalId, res.hooksActive);
+        }
         if (params.workspacePath && res.hooksActive !== undefined) {
           controlService.recordPendingHookStatus(
             params.workspacePath,
@@ -820,6 +913,9 @@ const rpc: any = (BrowserView.defineRPC as any)({
           mcpPort: mcpServer.getPort(),
           mcpToken: mcpServer.getToken(),
         });
+        if (params.terminalId && res.hooksActive !== undefined) {
+          hooksActiveByTerminal.set(params.terminalId, res.hooksActive);
+        }
         if (params.workspacePath && res.hooksActive !== undefined) {
           controlService.recordPendingHookStatus(
             params.workspacePath,
@@ -836,6 +932,9 @@ const rpc: any = (BrowserView.defineRPC as any)({
           mcpPort: mcpServer.getPort(),
           mcpToken: mcpServer.getToken(),
         });
+        if (params.terminalId && res.hooksActive !== undefined) {
+          hooksActiveByTerminal.set(params.terminalId, res.hooksActive);
+        }
         if (params.workspacePath && res.hooksActive !== undefined) {
           controlService.recordPendingHookStatus(
             params.workspacePath,
@@ -881,8 +980,34 @@ const rpc: any = (BrowserView.defineRPC as any)({
         );
       },
       archiveWorkspace: async (_params: any) => {
+        let archivedPath: string | undefined;
+        for (const repo of workspaceManager.getRepos()) {
+          const found = workspaceManager
+            .getWorkspaces(repo.id)
+            .find((w) => w.id === _params.workspaceId);
+          if (found) {
+            archivedPath = found.path;
+            break;
+          }
+        }
         const result = await workspaceManager.archiveWorkspace(_params.workspaceId);
-        if (result.success) await sessionStateManager.flush();
+        if (result.success) {
+          if (archivedPath) {
+            const cfg = workspaceManager.getConfig();
+            const muted = cfg.notifications?.mutedWorkspacePaths;
+            if (muted?.includes(archivedPath)) {
+              await workspaceManager.saveConfig({
+                ...cfg,
+                notifications: {
+                  ...cfg.notifications,
+                  mutedWorkspacePaths: muted.filter((p) => p !== archivedPath),
+                },
+              });
+              attentionManager.handleConfigChanged();
+            }
+          }
+          await sessionStateManager.flush();
+        }
         return result;
       },
       renameWorkspace: async (_params: any) => {
@@ -892,6 +1017,25 @@ const rpc: any = (BrowserView.defineRPC as any)({
         );
         if (result.success && result.oldPath && result.newPath && result.repoId) {
           sessionStateManager.migrateWorkspacePath(result.oldPath, result.newPath);
+          attentionManager.migrateWorkspacePath(
+            result.oldPath,
+            result.newPath,
+            result.workspace?.name,
+          );
+          const cfg = workspaceManager.getConfig();
+          const muted = cfg.notifications?.mutedWorkspacePaths;
+          if (muted?.includes(result.oldPath)) {
+            await workspaceManager.saveConfig({
+              ...cfg,
+              notifications: {
+                ...cfg.notifications,
+                mutedWorkspacePaths: Array.from(
+                  new Set(muted.map((p) => (p === result.oldPath ? result.newPath! : p))),
+                ),
+              },
+            });
+            attentionManager.handleConfigChanged();
+          }
           await sessionStateManager.flush();
           try {
             win.webview.rpc.send.workspaceRenamed({
@@ -1130,6 +1274,38 @@ const rpc: any = (BrowserView.defineRPC as any)({
         activityTracker.cleanStale();
         return activityTracker.allCWDStates();
       },
+      getAttentionState: () => {
+        activityTracker.cleanStale();
+        return attentionManager.getSnapshot();
+      },
+      playTestNotificationSound: (params: any) => {
+        nativeAttentionBridge.playSound(params?.soundName || DEFAULT_NOTIFICATION_SOUND);
+      },
+      getNotificationPermissionStatus: () => {
+        nativeAttentionBridge.refreshPermissionStatus();
+        return { status: nativeAttentionBridge.getPermissionStatus() };
+      },
+      openSystemNotificationSettings: () => {
+        if (process.platform === "darwin") {
+          Bun.spawn(
+            ["open", "x-apple.systempreferences:com.apple.Notifications-Settings.extension"],
+            { stdout: "ignore", stderr: "ignore" },
+          );
+        }
+      },
+      sendTestNotification: (params: any) => {
+        nativeAttentionBridge.refreshPermissionStatus();
+        nativeAttentionBridge.postNotification({
+          identifier: `tempest-test-${Date.now()}`,
+          title: "Tempest · Test notification",
+          body: "Notifications are working. Click to bring Tempest forward.",
+          playDefaultSound: false,
+        });
+        if (params?.playSound) {
+          nativeAttentionBridge.playSound(params?.soundName || DEFAULT_NOTIFICATION_SOUND);
+        }
+        return { status: nativeAttentionBridge.getPermissionStatus() };
+      },
 
       // --- Session State (Stream D) ---
       loadSessionState: async () => {
@@ -1140,6 +1316,9 @@ const rpc: any = (BrowserView.defineRPC as any)({
           state,
           knownWorkspacePaths,
         );
+        if (!filteredState || Object.keys(filteredState.workspaces).length === 0) {
+          sessionStateRestored = true;
+        }
         return await enrichStateForWebview(filteredState);
       },
       savePaneState: (_params: any) => {
@@ -1551,6 +1730,10 @@ const rpc: any = (BrowserView.defineRPC as any)({
       },
       notifyWorkspaceOpened: (params: any) => {
         setWorkspaceLastOpened(params.workspacePath);
+        if (params?.workspacePath) {
+          sessionStateManager.setSelectedWorkspacePath(params.workspacePath);
+          void sessionStateManager.flush();
+        }
       },
 
       // --- Scheduled Work ---
@@ -1870,6 +2053,7 @@ const rpc: any = (BrowserView.defineRPC as any)({
       // --- Terminal I/O (Stream A) ---
       writeToTerminal: (msg: any) => {
         if (typeof msg?.id === "string" && typeof msg?.data === "string") {
+          attentionManager.handleTerminalInput(msg.id, msg.data);
           controlService.handleHumanTerminalInput(msg.id, msg.data);
         } else {
           ptyManager.write(msg.id, msg.data);
@@ -1883,13 +2067,82 @@ const rpc: any = (BrowserView.defineRPC as any)({
       showNotification: (msg: any) => {
         Utils.showNotification({ title: msg.title, body: msg.body });
       },
+      terminalOscNotification: (msg: any) => {
+        attentionManager.handleOscNotification({
+          terminalId: msg.terminalId,
+          workspacePath: msg.workspacePath,
+          tabKind: msg.tabKind,
+          title: msg.title,
+          body: msg.body,
+        });
+      },
+      attentionVisibilityChanged: (msg: any) => {
+        // Native BrowserWindow focus/blur (and NSApplication.isActive) is the
+        // single source of truth for window focus, so clicking into a split
+        // <electrobun-webview> browser pane never marks Tempest as unfocused.
+        attentionManager.updateVisibleTerminals(
+          Array.isArray(msg.visibleTerminalIds) ? msg.visibleTerminalIds : [],
+        );
+      },
+      markTerminalSeen: (msg: any) => {
+        if (msg?.terminalId) attentionManager.markTerminalSeen(msg.terminalId);
+      },
+      markAllSeen: () => {
+        attentionManager.markAllSeen();
+      },
+      restoreUnseenTerminals: (msg: any) => {
+        sessionStateRestored = true;
+        if (!nativeFocusEventSeen) {
+          const active = nativeAttentionBridge.isAppActive();
+          attentionManager.setWindowFocused(active);
+          try {
+            win.webview.rpc.send.windowFocusChanged({ focused: active });
+          } catch { /* webview not ready yet */ }
+        }
+        if (Array.isArray(msg?.entries) && msg.entries.length > 0) {
+          attentionManager.restoreUnseenTerminals(msg.entries);
+        }
+        const snap = attentionManager.getSnapshot();
+        const unseenIds = new Set<string>();
+        for (const [id, rec] of Object.entries(snap.byTerminalId)) {
+          if (rec.state === "done_unseen") unseenIds.add(id);
+        }
+        sessionStateManager.updateUnseenDone(unseenIds);
+        void sessionStateManager.flush();
+      },
+      syncTerminalMetadata: (msg: any) => {
+        if (Array.isArray(msg?.entries)) {
+          attentionManager.syncTerminalMetadata(msg.entries);
+        }
+      },
 
       // --- Pane state sync (Stream B + D) ---
       paneTreeChanged: (_msg: any) => {
         enrichTreeWithSessionIds(_msg.tree, _msg.workspacePath);
         enrichTreeWithShellCwds(_msg.tree);
+        if (sessionStateRestored) {
+          const snap = attentionManager.getSnapshot();
+          const stampUnseen = (node: any): void => {
+            if (!node) return;
+            if (node.type === "leaf" && node.pane?.tabs) {
+              for (const tab of node.pane.tabs) {
+                if (!tab.terminalId) continue;
+                if (snap.byTerminalId[tab.terminalId]?.state === "done_unseen") {
+                  tab.unseenDone = true;
+                } else {
+                  delete tab.unseenDone;
+                }
+              }
+            } else if (node.type === "split" && node.children) {
+              for (const child of node.children) stampUnseen(child);
+            }
+          };
+          stampUnseen(_msg.tree);
+        }
         sessionStateManager.savePaneState(_msg.workspacePath, _msg.tree);
-        sessionStateManager.setSelectedWorkspacePath(_msg.workspacePath);
+        if (!_msg.keepSelectedWorkspace) {
+          sessionStateManager.setSelectedWorkspacePath(_msg.workspacePath);
+        }
 
         // Some updates (e.g. Pi session path discovery) should be persisted
         // immediately to reduce loss risk on abrupt shutdown.
@@ -1956,6 +2209,22 @@ const win: any = new BrowserWindow({
 // keeps them level with those icons instead of drifting below.
 win.setWindowButtonPosition(12, 12);
 
+win.on("focus", () => {
+  nativeFocusEventSeen = true;
+  nativeAttentionBridge.refreshPermissionStatus();
+  attentionManager.setWindowFocused(true);
+  try {
+    win.webview.rpc.send.windowFocusChanged({ focused: true });
+  } catch { /* webview not ready yet */ }
+});
+win.on("blur", () => {
+  nativeFocusEventSeen = true;
+  attentionManager.setWindowFocused(false);
+  try {
+    win.webview.rpc.send.windowFocusChanged({ focused: false });
+  } catch { /* webview not ready yet */ }
+});
+
 // --- Stream A: Wire PTY output/exit to webview ---
 // Before the webview attaches, RPC sends throw synchronously — swallow those
 // silently. Once we've seen one successful send we flip `webviewSendReady` and
@@ -1976,6 +2245,10 @@ ptyManager.onOutput((id, data, seq) => {
 
 ptyManager.onExit((id, exitCode) => {
   antigravityConversationByTerminal.delete(id);
+  hooksActiveByTerminal.delete(id);
+  if (!isShuttingDown) {
+    attentionManager.handleTerminalExit(id);
+  }
   controlService.handleTerminalExit(id, exitCode);
   void sessionManager.cleanupSessionArtifacts(id);
   try {
@@ -2010,6 +2283,7 @@ workspaceManager.onSidebarInfoUpdated = (workspacePath, info) => {
 };
 workspaceManager.onConfigChanged = (config) => {
   perfTrace.configure(config.performanceLogging);
+  attentionManager.handleConfigChanged();
   try {
     win.webview.rpc.send.configChanged(config);
   } catch { /* webview not ready yet */ }
@@ -2439,6 +2713,8 @@ async function shutdown() {
     httpServer.stop();
     controlServer.stop();
     controlService.dispose();
+    attentionManager.dispose();
+    nativeAttentionBridge.dispose();
     mcpServer.stop();
   })();
 

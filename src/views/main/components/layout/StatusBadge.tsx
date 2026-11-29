@@ -2,6 +2,7 @@ import { WorkspaceStatus } from "../../../../shared/ipc-types";
 
 const statusConfig: Record<WorkspaceStatus, { label: string; color: string }> = {
   [WorkspaceStatus.Working]: { label: "WORKING", color: "var(--ctp-green)" },
+  [WorkspaceStatus.DoneUnseen]: { label: "DONE", color: "var(--ctp-blue)" },
   [WorkspaceStatus.NeedsInput]: { label: "NEEDS INPUT", color: "var(--ctp-red)" },
   [WorkspaceStatus.Exited]: { label: "EXITED", color: "var(--ctp-yellow)" },
   [WorkspaceStatus.Error]: { label: "ERROR", color: "var(--ctp-red)" },

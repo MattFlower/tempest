@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { NotificationsConfig } from "../../shared/attention-types";
 import type {
   AppConfig,
   DefaultWorkspacePaneKind,
@@ -135,6 +136,34 @@ function normalizePerformanceLogging(value: unknown): PerformanceLoggingConfig |
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function normalizeNotificationsConfig(value: unknown): NotificationsConfig | undefined {
+  if (!isRecord(value)) return undefined;
+  const out: NotificationsConfig = {};
+  if (typeof value.silenced === "boolean") out.silenced = value.silenced;
+  if (typeof value.notifyOnNeedsInput === "boolean") {
+    out.notifyOnNeedsInput = value.notifyOnNeedsInput;
+  }
+  if (typeof value.notifyOnTurnFinished === "boolean") {
+    out.notifyOnTurnFinished = value.notifyOnTurnFinished;
+  }
+  if (typeof value.playSound === "boolean") out.playSound = value.playSound;
+  if (typeof value.soundName === "string" && value.soundName.trim().length > 0) {
+    out.soundName = value.soundName.trim();
+  }
+  if (typeof value.showDockBadge === "boolean") out.showDockBadge = value.showDockBadge;
+  if (Array.isArray(value.mutedWorkspacePaths)) {
+    const unique = Array.from(
+      new Set(
+        value.mutedWorkspacePaths.filter(
+          (item): item is string => typeof item === "string" && item.trim().length > 0,
+        ),
+      ),
+    );
+    out.mutedWorkspacePaths = unique;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function normalizeConfig(raw: unknown): AppConfig {
   const defaults = defaultConfig();
   if (!isRecord(raw)) return defaults;
@@ -224,6 +253,8 @@ export function normalizeConfig(raw: unknown): AppConfig {
   if (saveActions) normalized.editorSaveActions = saveActions;
   const performanceLogging = normalizePerformanceLogging(raw.performanceLogging);
   if (performanceLogging) normalized.performanceLogging = performanceLogging;
+  const notifications = normalizeNotificationsConfig(raw.notifications);
+  if (notifications) normalized.notifications = notifications;
 
   return normalized;
 }

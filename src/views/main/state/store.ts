@@ -8,6 +8,11 @@
 import { create } from "zustand";
 import type { SourceRepo, TempestWorkspace, WorkspaceSidebarInfo, AppConfig } from "../models/workspace";
 import { type ActivityState, type AgentInboxState, ViewMode, type DirEntry, type SidebarView, type VCSStatusResult } from "../../../shared/ipc-types";
+import type {
+  AgentAttentionRecord,
+  AgentAttentionState,
+  AttentionSnapshot,
+} from "../../../shared/attention-types";
 import type { PaneNode } from "../models/pane-node";
 import type { RunTab } from "../models/run-tab";
 
@@ -45,6 +50,14 @@ export interface TempestStore {
 
   // --- Activity state (from hook events) ---
   workspaceActivity: Record<string, ActivityState>; // keyed by workspace path
+
+  // --- Agent attention state (per-tab & rolled-up per-workspace) ---
+  attentionByTerminalId: Record<string, AgentAttentionRecord>;
+  attentionByWorkspacePath: Record<string, AgentAttentionState>;
+  attentionBadgeCount: number;
+  windowFocused: boolean;
+  setAttentionSnapshot: (snapshot: AttentionSnapshot) => void;
+  setWindowFocused: (focused: boolean) => void;
 
   // --- Deferred incoming agent messages (per terminalId) ---
   agentInboxByTerminalId: Record<string, AgentInboxState>;
@@ -89,7 +102,7 @@ export interface TempestStore {
   recentFilesPaletteVisible: boolean;
   findInFilesVisible: boolean;
   settingsDialogVisible: boolean;
-  settingsDialogInitialTab: "general" | "remote" | "tools" | "appearance" | "diagnostics" | "keybindings";
+  settingsDialogInitialTab: "general" | "notifications" | "remote" | "tools" | "appearance" | "diagnostics" | "keybindings";
   cloneRepoDialogVisible: boolean;
   createClaudeSettingsRequest: CreateClaudeSettingsRequest | null;
   httpServerRunning: boolean;
@@ -172,7 +185,7 @@ export interface TempestStore {
   toggleFindInFiles: () => void;
   setFindInFilesVisible: (visible: boolean) => void;
   toggleSettingsDialog: () => void;
-  openSettingsTab: (tab: "general" | "remote" | "tools" | "appearance" | "diagnostics" | "keybindings") => void;
+  openSettingsTab: (tab: "general" | "notifications" | "remote" | "tools" | "appearance" | "diagnostics" | "keybindings") => void;
   showCloneRepoDialog: () => void;
   hideCloneRepoDialog: () => void;
   showCreateClaudeSettingsDialog: (req: CreateClaudeSettingsRequest) => void;
@@ -210,6 +223,21 @@ export const useStore = create<TempestStore>((set) => ({
     })),
 
   workspaceActivity: {},
+
+  attentionByTerminalId: {},
+  attentionByWorkspacePath: {},
+  attentionBadgeCount: 0,
+  windowFocused:
+    typeof document !== "undefined"
+      ? document.visibilityState === "visible" && document.hasFocus()
+      : true,
+  setAttentionSnapshot: (snapshot) =>
+    set({
+      attentionByTerminalId: snapshot.byTerminalId,
+      attentionByWorkspacePath: snapshot.byWorkspacePath,
+      attentionBadgeCount: snapshot.badgeCount,
+    }),
+  setWindowFocused: (focused) => set({ windowFocused: focused }),
 
   agentInboxByTerminalId: {},
   agentInboxVersions: {},
@@ -530,6 +558,10 @@ export const useStore = create<TempestStore>((set) => ({
       if (s.workspaceActivity[oldPath] !== undefined) {
         const { [oldPath]: activity, ...rest } = s.workspaceActivity;
         result.workspaceActivity = { ...rest, [newPath]: activity! };
+      }
+      if (s.attentionByWorkspacePath[oldPath] !== undefined) {
+        const { [oldPath]: att, ...rest } = s.attentionByWorkspacePath;
+        result.attentionByWorkspacePath = { ...rest, [newPath]: att! };
       }
       if (s.hiddenWorkspacePaths[oldPath]) {
         const { [oldPath]: _hidden, ...rest } = s.hiddenWorkspacePaths;

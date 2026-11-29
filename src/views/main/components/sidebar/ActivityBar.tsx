@@ -76,6 +76,25 @@ export function ActivityBar() {
   const runPaneVisible = useStore((s) =>
     selectedWorkspacePath ? (s.runPaneVisible[selectedWorkspacePath] ?? false) : false,
   );
+  const attentionByTerminalId = useStore((s) => s.attentionByTerminalId);
+  const mutedWorkspacePaths = useStore(
+    (s) => s.config?.notifications?.mutedWorkspacePaths,
+  );
+  const mutedSet = mutedWorkspacePaths?.length
+    ? new Set(mutedWorkspacePaths)
+    : null;
+  const attentionCounts = Object.values(attentionByTerminalId).reduce(
+    (acc, rec) => {
+      if (mutedSet && rec.workspacePath && mutedSet.has(rec.workspacePath)) {
+        return acc;
+      }
+      if (rec.state === "needs_input") acc.needsInput++;
+      else if (rec.state === "done_unseen") acc.doneUnseen++;
+      return acc;
+    },
+    { needsInput: 0, doneUnseen: 0 },
+  );
+  const waitingTotal = attentionCounts.needsInput + attentionCounts.doneUnseen;
 
   useEffect(() => {
     if (selectedWorkspacePath) {
@@ -161,6 +180,41 @@ export function ActivityBar() {
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
           <path d="M3 6a2 2 0 0 1 2-2h3.3a2 2 0 0 1 1.4.6l1.4 1.4h7.9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z" />
         </svg>
+      </IconButton>
+      <IconButton
+        title={
+          waitingTotal > 0
+            ? `Attention (${waitingTotal} waiting)`
+            : "Attention"
+        }
+        isActive={isSidebarViewActive("attention")}
+        onClick={() => handleShowSidebarView("attention")}
+      >
+        <svg
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+          <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+        </svg>
+        {waitingTotal > 0 && (
+          <span
+            className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-1 rounded-full flex items-center justify-center text-[9px] font-bold leading-none"
+            style={{
+              backgroundColor:
+                attentionCounts.needsInput > 0 ? "var(--ctp-red)" : "var(--ctp-blue)",
+              color: "#111111",
+            }}
+          >
+            {waitingTotal > 99 ? "99+" : waitingTotal}
+          </span>
+        )}
       </IconButton>
 
       <Divider />

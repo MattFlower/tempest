@@ -43,6 +43,7 @@ jobs:
           bun run build:cli
           bun run build:native
           codesign --force --options runtime --timestamp --sign "$ELECTROBUN_DEVELOPER_ID" src/bun/native/dist/libtempest-macos-attention.dylib
+          codesign --verify --strict --verbose=2 src/bun/native/dist/libtempest-macos-attention.dylib
           bun x electrobun build --env=stable
         env:
           ELECTROBUN_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
@@ -59,7 +60,6 @@ jobs:
             echo "ERROR: No .dmg found in artifacts/"
             exit 1
           fi
-          codesign --verify --strict --verbose=2 "$APP_PATH/Contents/Resources/app/bun/libtempest-macos-attention.dylib"
           echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
           echo "DMG_PATH=$DMG_PATH" >> "$GITHUB_ENV"
           echo "Found app: $APP_PATH"

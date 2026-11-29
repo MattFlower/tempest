@@ -7,10 +7,20 @@
 // Control traffic is JSON (FRAME_JSON). Terminal bytes travel in binary
 // frames so the hot path never pays for base64 or JSON string escaping.
 //
-// FROZEN CORE: the frame layout above, FRAME_JSON, and the request shapes of
-// `hello`, `list`, `kill` and `shutdown` (plus the `ok` / `error` fields of
-// their responses) must never change. Any future Tempest must be able to
-// enumerate and stop any past daemon. Everything else is governed by
+// FROZEN CORE: these must never change, because any future Tempest must be
+// able to enumerate and stop any past daemon:
+//
+//   - the frame layout above and FRAME_JSON;
+//   - the request shapes of `hello`, `list`, `kill` and `shutdown`;
+//   - in responses: `ok` and `error`; `protocol` and `terminals` of `hello`;
+//     `terminals` of `list`; `remaining` of `shutdown`;
+//   - of each terminal descriptor: `id`, `pid`, `startedAt`, and in `meta`
+//     (app-owned, otherwise opaque) the optional `kind`, `label` and
+//     `workspacePath`;
+//   - on disk: `<dir>/ptyd-<build>.json` holding `pid`, `token` and
+//     `socketPath` (see paths.ts).
+//
+// protocol.test.ts pins this list. Everything else is governed by
 // PROTOCOL_VERSION.
 
 export const PROTOCOL_VERSION = 1;

@@ -1,14 +1,12 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
-  closeSync,
   existsSync,
-  openSync,
+  linkSync,
   readFileSync,
   renameSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import { dirname } from "node:path";
 import { PtyHost } from "../bun/pty-host";
@@ -49,6 +47,10 @@ const KILL_GRACE_MS = 3_000;
 const MAX_HOOK_EVENTS_PER_PID = 200;
 const MAX_HOOK_EVENTS = 4_000;
 const MAX_HOOK_PAYLOAD_BYTES = 256 * 1024;
+/** Cap on the journal's total payload size; the oldest events go first. */
+const MAX_HOOK_JOURNAL_BYTES = 16 * 1024 * 1024;
+/** A connection that has not authenticated by then is closed, so it cannot keep the daemon alive. */
+const HELLO_DEADLINE_MS = 10_000;
 
 export interface PtyDaemonOptions {
   dir: string;
@@ -64,6 +66,7 @@ interface Client {
   decoder: FrameDecoder;
   authed: boolean;
   socket: { end(): void };
+  helloTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface TerminalRecord {
@@ -128,6 +131,7 @@ export class PtyDaemon {
   /** Hook events in arrival order. Kept while the app is away so it can catch up. */
   private hookJournal: Array<{ n: number; pid: number; payload: string }> = [];
   private hookCounter = 0;
+  private hookJournalBytes = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectPolicy: DisconnectPolicy = "kill";
   private holdsLock = false;
@@ -152,6 +156,7 @@ export class PtyDaemon {
       if (record?.pid) {
         // The agent is gone; its history can no longer affect anything.
         this.hookJournal = this.hookJournal.filter((e) => e.pid !== record.pid);
+        this.hookJournalBytes = this.hookJournal.reduce((sum, e) => sum + e.payload.length, 0);
       }
       this.records.delete(id);
       this.broadcast(encodeJsonFrame({ t: "ev", ev: "exit", id, code }));
@@ -191,6 +196,15 @@ export class PtyDaemon {
             socket,
           };
           socket.data = { client };
+          client.helloTimer = setTimeout(() => {
+            if (client.authed) return;
+            self.handleClose(client);
+            try {
+              socket.end();
+            } catch {
+              // Already closed
+            }
+          }, HELLO_DEADLINE_MS);
           self.clients.add(client);
           self.updateIdleTimer();
         },
@@ -285,14 +299,21 @@ export class PtyDaemon {
     }
     const n = ++this.hookCounter;
     this.hookJournal.push({ n, pid, payload });
+    this.hookJournalBytes += payload.length;
 
     let forPid = 0;
     for (const entry of this.hookJournal) if (entry.pid === pid) forPid++;
     if (forPid > MAX_HOOK_EVENTS_PER_PID) {
       const index = this.hookJournal.findIndex((e) => e.pid === pid);
+      this.hookJournalBytes -= this.hookJournal[index]!.payload.length;
       this.hookJournal.splice(index, 1);
     }
-    if (this.hookJournal.length > MAX_HOOK_EVENTS) this.hookJournal.shift();
+    while (
+      this.hookJournal.length > 1 &&
+      (this.hookJournal.length > MAX_HOOK_EVENTS || this.hookJournalBytes > MAX_HOOK_JOURNAL_BYTES)
+    ) {
+      this.hookJournalBytes -= this.hookJournal.shift()!.payload.length;
+    }
 
     this.broadcast(encodeJsonFrame({ t: "ev", ev: "hook", n, payload }));
   }
@@ -302,15 +323,23 @@ export class PtyDaemon {
    * whose owner is dead, or alive but not answering on the socket, is stale.
    */
   private async acquireLock(): Promise<boolean> {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      // Written elsewhere and linked into place, so the lock never exists
+      // without its owner's pid in it.
+      const mine = `${this.paths.lockPath}.new-${process.pid}`;
+      writeFileSync(mine, String(process.pid), { mode: 0o600 });
       try {
-        const fd = openSync(this.paths.lockPath, "wx", 0o600);
-        writeSync(fd, String(process.pid));
-        closeSync(fd);
+        linkSync(mine, this.paths.lockPath);
         this.holdsLock = true;
         return true;
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+      } finally {
+        try {
+          unlinkSync(mine);
+        } catch {
+          // Already removed
+        }
       }
 
       let ownerPid = 0;
@@ -331,14 +360,48 @@ export class PtyDaemon {
         if (await canConnect(this.paths.socketPath, 200)) return false;
       }
 
-      console.log(`[ptyd] removing stale lock held by pid ${ownerPid}`);
+      // Take the stale lock over atomically. Renaming it aside succeeds for
+      // exactly one contender; removing it would let a second contender, who
+      // read the same dead pid, delete the lock the first had just created.
+      console.log(`[ptyd] taking over stale lock held by pid ${ownerPid}`);
+      const aside = `${this.paths.lockPath}.stale-${process.pid}`;
       try {
-        unlinkSync(this.paths.lockPath);
+        renameSync(this.paths.lockPath, aside);
       } catch {
-        // Someone else removed it
+        // Someone else took it over first; look again.
+        continue;
+      }
+      let asidePid = -1;
+      try {
+        asidePid = Number(readFileSync(aside, "utf-8").trim());
+      } catch {
+        // Unreadable: treat as not the lock we examined.
+      }
+      if (asidePid !== ownerPid) {
+        // The lock changed hands between reading and renaming: what we moved
+        // belongs to a live daemon. Put it back unless a new one appeared.
+        try {
+          linkSync(aside, this.paths.lockPath);
+        } catch {
+          // A new lock exists already
+        }
+      }
+      try {
+        unlinkSync(aside);
+      } catch {
+        // Already removed
       }
     }
     return false;
+  }
+
+  /** Whether the lock file still names this process. */
+  private ownsLock(): boolean {
+    try {
+      return Number(readFileSync(this.paths.lockPath, "utf-8").trim()) === process.pid;
+    } catch {
+      return false;
+    }
   }
 
   private sendTo(client: Client, frame: Uint8Array): void {
@@ -402,6 +465,7 @@ export class PtyDaemon {
         return;
       }
       client.authed = true;
+      if (client.helloTimer) clearTimeout(client.helloTimer);
       if (req.onDisconnect === "keep" || req.onDisconnect === "kill") {
         this.disconnectPolicy = req.onDisconnect;
       }
@@ -558,14 +622,19 @@ export class PtyDaemon {
    * Resolves with the number of terminals that would not die.
    */
   private async killAllAndWait(): Promise<number> {
-    const pids = this.host.list().map((t) => t.pid);
+    const targets = this.host.list().map((t) => ({ id: t.id, pid: t.pid }));
     this.host.killAll();
     const deadline = Date.now() + KILL_GRACE_MS;
     while (this.host.size > 0 && Date.now() < deadline) {
       await Bun.sleep(25);
     }
-    for (const pid of pids) {
-      for (const target of [-pid, pid]) {
+    const alive = new Set(this.host.list().map((t) => t.id));
+    for (const { id, pid } of targets) {
+      // The process group outlives its leader while anything is left in it,
+      // and its id cannot be reused meanwhile, so the group is always safe
+      // to signal. The bare pid of a terminal that already exited is not: it
+      // may belong to an unrelated process by now.
+      for (const target of alive.has(id) ? [-pid, pid] : [-pid]) {
         try {
           process.kill(target, "SIGKILL");
         } catch {
@@ -582,6 +651,7 @@ export class PtyDaemon {
 
   private handleClose(client: Client | undefined): void {
     if (!client || !this.clients.delete(client)) return;
+    if (client.helloTimer) clearTimeout(client.helloTimer);
     if (this.mcpUpstreamClient === client) {
       this.mcpUpstreamClient = null;
       this.mcp.setUpstream(null);
@@ -650,13 +720,20 @@ export class PtyDaemon {
     this.hookServer = null;
     this.mcp.stop();
 
-    const files = [this.paths.socketPath, this.paths.hookSocketPath, this.paths.infoPath];
-    if (this.holdsLock) files.push(this.paths.lockPath);
-    for (const file of files) {
-      try {
-        unlinkSync(file);
-      } catch {
-        // Already removed
+    // If another daemon took the lock over (it judged this one dead), the
+    // files at these paths are now its own.
+    if (this.holdsLock && this.ownsLock()) {
+      for (const file of [
+        this.paths.socketPath,
+        this.paths.hookSocketPath,
+        this.paths.infoPath,
+        this.paths.lockPath,
+      ]) {
+        try {
+          unlinkSync(file);
+        } catch {
+          // Already removed
+        }
       }
     }
     this.holdsLock = false;

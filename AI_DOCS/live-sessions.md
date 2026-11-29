@@ -44,9 +44,11 @@ behind.
   (`computeDaemonBuild`). It names a daemon *generation*.
 - Socket paths longer than `sun_path` allows fall back to
   `/tmp/tempest-<uid>/` (`daemonPaths`).
-- One daemon per directory and build: an exclusive-create lock file holding
-  the owner's pid. A lock whose owner is dead, or alive but not answering
-  on the socket, is taken over.
+- One daemon per directory and build: a lock file holding the owner's pid,
+  created by linking a finished file into place so it is never empty. A
+  lock whose owner is dead, or alive but not answering on the socket, is
+  taken over by renaming it aside, which only one contender can win. A
+  daemon removes its files on exit only if the lock still names it.
 - It exits 30 s after it has neither terminals nor a client, removing its
   files. `TEMPEST_NO_DAEMON=1` disables it.
 
@@ -57,34 +59,71 @@ terminal bytes travel in binary frames (`FRAME_OUTPUT`, `FRAME_INPUT`,
 `FRAME_REPLAY`), so there is no base64 on this hop. The first request must
 be `hello` with the token from the info file.
 
-**Frozen core.** The frame layout, `FRAME_JSON`, and the shapes of `hello`,
-`list`, `kill` and `shutdown` never change. Any Tempest can list and stop
-any daemon ever shipped (`tempest sessions` relies on this). Everything
-else is governed by `PROTOCOL_VERSION`.
+**Frozen core.** Any Tempest can list and stop any daemon ever shipped
+(`tempest sessions` relies on this), so these never change: the frame
+layout and `FRAME_JSON`; the requests `hello`, `list`, `kill` and
+`shutdown`; the response fields `ok`, `error`, `protocol`, `terminals` and
+`remaining`; the descriptor fields `id`, `pid`, `startedAt` and
+`meta.kind` / `meta.label` / `meta.workspacePath`; and the info file's
+name, `pid`, `token` and `socketPath`. The full list is at the top of
+`protocol.ts` and a test in `daemon.test.ts` pins it. Everything else is
+governed by `PROTOCOL_VERSION`.
 
 **Generations.** New terminals always go to the daemon of the app's own
 build. On launch `PtyManager.adoptRunningTerminals` also connects to every
 other `ptyd-*.json` in the channel directory; those daemons are
 attach-only and exit when their last terminal does. A daemon whose
 protocol differs stays connected but is only listable and stoppable
-(`incompatibleTerminals`). Nothing is stopped by an update. When you change
-the protocol incompatibly, bump `PROTOCOL_VERSION`; the build hash already
-changes whenever the daemon's code does.
+(`incompatibleTerminals`); the app says so in a notification at launch.
+Nothing is stopped by an update. The build hash already changes whenever
+the daemon's code does, so a `PROTOCOL_VERSION` bump is only for a change
+an older daemon cannot be attached through.
+
+**Avoid bumping `PROTOCOL_VERSION`.** Sessions in an incompatible daemon
+cannot be reattached, get no hook replay and no MCP upstream, and their
+saved tabs restore the old way: the agent's session is *resumed in a second
+process* while the first still runs. Prefer additive changes (new ops, new
+optional fields; unknown frame types and ops are already ignored or
+refused cleanly). If a bump is unavoidable, handle those tabs first.
 
 ## Output path
 
 `PtyHost` (`src/bun/pty-host.ts`) is the old in-process PTY code: it
 coalesces reads in a microtask, numbers each chunk and keeps a 1 MB ring.
 The daemon runs one; the app also has one as the fallback. In daemon mode
-the daemon is the sequence authority and the app forwards each frame to the
-webview as it arrives. There is no timer on the output path. A client that
-falls 64 MB behind is dropped and re-attaches from the ring.
+the app forwards each frame to the webview as it arrives. There is no
+timer on the output path.
+
+The daemon's sequence numbers are used only to tell whether a frame is
+already covered by a replay. `DaemonBackend` numbers what it forwards
+itself (`emitSeq`, always contiguous), because the webview's sequencer
+stalls on a gap and a reconnect can skip output.
+
+A response and the frames after it can arrive in one read, and an `await`
+continuation runs only after the whole read has been processed. State that
+later frames depend on (the mirror for a new terminal, a replay) is
+therefore applied in the frame loop through `request(..., { apply })`,
+never after the `await`.
+
+**Losing the connection.** The daemon drops a client that falls 64 MB
+behind. `DaemonBackend` then reconnects once without starting anything.
+Terminals the daemon still holds carry on: if output was missed, the
+webview gets a terminal reset followed by the daemon's ring. Terminals it
+no longer holds, or all of them if it cannot be reached, are reported as
+exited with code -1.
 
 `PtyManager` (`src/bun/pty-manager.ts`) routes each terminal to a
 `DaemonBackend` or the local `PtyHost`. `DaemonBackend` mirrors pid,
 sequence, ring and exit code, so every `PtyManager` method except `create`
 is synchronous. The child's environment is resolved in the app
 (`buildEnv`) and sent whole; the daemon never adds its own.
+
+`create` falls back to the in-process host only when the daemon cannot be
+reached. If a spawn request was sent and its outcome is unknown, the app
+reconnects and asks the daemon whether it holds the terminal
+(`recoverSpawn`) before starting anything, so a command is not run twice.
+After a daemon fails to start, another start is not attempted for a
+minute, so only the first terminal waits for it.
 
 `bun scripts/pty-bench.ts` compares the two paths (about 10–15 % lower
 throughput and ~8 µs more per keystroke echo via the daemon when this was
@@ -124,8 +163,9 @@ emulator in the daemon.
 Daemon-hosted agents are given `ptyd-<build>.hook.sock`
 (`HookSettingsBuilder.socketPathProvider`). The daemon accepts each
 connection whether or not an app is attached, so a hook never stalls its
-agent; it numbers the event, keeps the last 200 per agent pid, and relays
-it. On connect the app replays the journal through the normal hook handler
+agent; it numbers the event, keeps the last 200 per agent pid (4000 and
+16 MB in total), and relays it. The numbering restarts with each daemon
+process, so the client's watermark is kept per daemon identity. On connect the app replays the journal through the normal hook handler
 with `replayed = true`, which is how activity state is correct for sessions
 that worked while Tempest was closed. `getActivityState` waits for that
 replay. The app's own socket (`appSocketPath`) still serves in-process
@@ -170,7 +210,13 @@ completion, and the quit is issued again (`quitTempest` / `finishQuit` in
   running (`countBusySessions`).
 - Keeping posts a notification with the count.
 - Stop uses the daemon's `shutdown {killAll}`: hang up, wait 3 s, then
-  SIGKILL each terminal's process group.
+  SIGKILL each terminal's process group. The layout is flushed to disk
+  before sessions are stopped.
+- If the window is already closed (the quit came from closing it), the
+  confirmation has no Cancel: there would be nothing to return to.
+- Electrobun's updater asks for quit approval through the same
+  `before-quit` event, which this handler declines once. Tempest does not
+  use that updater; revisit the handler before adopting it.
 - `tempest sessions [list] | stop <id> | --all` talks to the daemons
   directly and works while the app is closed.
 
@@ -191,3 +237,11 @@ dev builds share the bundle name and identifier.
 - A session whose workspace no longer exists cannot be given a tab; it is
   reported by notification and `tempest sessions`.
 - Surviving a reboot is out of scope.
+- If the daemon dies between building an agent's command line and spawning
+  it, the agent runs in-process but was given the daemon's hook socket and
+  MCP address, so it has no activity dots or Tempest tools.
+- The seven-day cleanup of injected hook/MCP files is skipped while any
+  session older than six days is running, since its agent may still read
+  them. Hook commands point into the app bundle, so after an update old
+  agents run the new `tempest-hook.ts`; keep its wire format compatible.
+- Old `ptyd-*.log` files are not pruned.

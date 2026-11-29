@@ -224,12 +224,23 @@ const mcpServer = new McpHttpServer({
     return true;
   },
 });
-HookSettingsBuilder.cleanupStaleSettingsFiles().catch((err) =>
-  console.error("[main] Settings cleanup failed:", err),
-);
-cleanupStaleAntigravityInjectionDirs().catch((err) =>
-  console.error("[main] Antigravity injection dir cleanup failed:", err),
-);
+// Both cleanups delete by age. A session can now outlive the age limit, and
+// its agent may still read the files it was started with, so they are
+// skipped while any session that old is running.
+function cleanupStaleInjectionFiles(): void {
+  const sixDaysMs = 6 * 24 * 60 * 60 * 1000;
+  if (ptyManager.daemonTerminals().some((t) => Date.now() - t.startedAt > sixDaysMs)) {
+    console.log("[main] Skipping stale hook/MCP file cleanup: a long-running session may use them");
+    return;
+  }
+  HookSettingsBuilder.cleanupStaleSettingsFiles().catch((err) =>
+    console.error("[main] Settings cleanup failed:", err),
+  );
+  cleanupStaleAntigravityInjectionDirs().catch((err) =>
+    console.error("[main] Antigravity injection dir cleanup failed:", err),
+  );
+}
+void adoptedTerminals.then(cleanupStaleInjectionFiles);
 const activityTracker = new SessionActivityTracker();
 /** Last Antigravity conversation id sent to the webview, per terminal. */
 const antigravityConversationByTerminal = new Map<string, string>();
@@ -886,12 +897,15 @@ async function reopenUntabbedSessions(): Promise<void> {
   await adoptedTerminals;
   await ensureWorkspaceManagerInitialized();
 
+  // Only sessions found running at launch: one started since then has a tab
+  // on its way already.
+  const foundAtLaunch = new Set(await adoptedTerminals);
   const tabbed = sessionStateManager.collectLiveTerminalIds();
   const metaById = new Map(ptyManager.adoptedTerminalMeta().map((t) => [t.id, t.meta]));
   const agentKinds = new Set(["claude", "codex", "pi", "antigravity"]);
 
   for (const terminal of ptyManager.daemonTerminals()) {
-    if (tabbed.has(terminal.id)) continue;
+    if (!foundAtLaunch.has(terminal.id) || tabbed.has(terminal.id)) continue;
     const meta = metaById.get(terminal.id) as PersistedTerminalRecord | undefined;
     const workspacePath = meta?.workspacePath;
     const workspace = workspacePath ? workspaceManager.findWorkspaceByPath(workspacePath) : undefined;
@@ -928,6 +942,20 @@ async function reopenUntabbedSessions(): Promise<void> {
       body:
         `${unplacedSessionCount} background session${unplacedSessionCount === 1 ? " is" : "s are"} ` +
         "running without a tab. Run `tempest sessions` to see or stop them.",
+    });
+  }
+
+  // Sessions held by a daemon whose protocol this build cannot speak keep
+  // running but cannot be shown; say so rather than leave them out of sight.
+  const incompatible = ptyManager.incompatibleTerminals().length;
+  if (incompatible > 0) {
+    console.warn(`[main] ${incompatible} session(s) belong to an incompatible daemon`);
+    Utils.showNotification({
+      title: "Tempest",
+      body:
+        `${incompatible} session${incompatible === 1 ? "" : "s"} from an earlier version of Tempest ` +
+        `${incompatible === 1 ? "is" : "are"} still running but cannot be shown in this version. ` +
+        "Run `tempest sessions` to see or stop them.",
     });
   }
 }
@@ -2928,6 +2956,9 @@ async function shutdown(sessions?: "keep" | "stop") {
     // By default terminals keep running in tempest-ptyd and the next launch
     // reattaches. In-process terminals (no daemon) end with this process
     // either way.
+    // The layout is saved first: stopping sessions can take several seconds,
+    // and the quit must not be forced through before the state is on disk.
+    await sessionStateManager.flush();
     if ((sessions ?? workspaceManager.getConfig().sessionsOnQuit ?? "keep") === "stop") {
       const remaining = await ptyManager.stopAll();
       if (remaining !== 0) {
@@ -2965,6 +2996,11 @@ async function shutdown(sessions?: "keep" | "stop") {
 // whole, and then the quit is issued again and allowed through.
 let quitApproved = false;
 let quitInProgress = false;
+/** The main window has been closed (the quit came from closing it). */
+let mainWindowClosed = false;
+win.on("close", () => {
+  mainWindowClosed = true;
+});
 
 /**
  * Sessions that are in the middle of something: an agent that is working or
@@ -3028,9 +3064,13 @@ async function resolveQuitSessions(requested?: "keep" | "stop"): Promise<"keep" 
         title: "Quit Tempest",
         message: "Stop sessions that are still running?",
         detail: `${parts.join(" and ")}. Quitting now will stop them.`,
-        buttons: ["Stop and Quit", "Keep Running and Quit", "Cancel"],
-        defaultId: 2,
-        cancelId: 2,
+        // With the window already closed there is nothing to return to, so
+        // cancelling is not offered: it would leave the app running unseen.
+        buttons: mainWindowClosed
+          ? ["Stop and Quit", "Keep Running and Quit"]
+          : ["Stop and Quit", "Keep Running and Quit", "Cancel"],
+        defaultId: mainWindowClosed ? 1 : 2,
+        cancelId: mainWindowClosed ? 1 : 2,
       });
       if (response === 0) return "stop";
       if (response === 1) return "keep";

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DaemonBackend } from "../bun/pty-daemon-client";
 import { PtyManager } from "../bun/pty-manager";
@@ -194,13 +194,15 @@ describe("tempest-ptyd", () => {
     expect(await second.syncAdopted("t1")).toEqual({ truncated: false, altScreen: false, cols: 80, rows: 24 });
     expect(await second.syncAdopted("t1")).toBeNull();
     expect(text(second, "t1")).toContain("before");
-    expect(second.getBufferedOutput("t1")!.seq).toBe(seqBefore);
+    // The app numbers what it forwards itself; nothing has been forwarded yet.
+    expect(second.getBufferedOutput("t1")!.seq).toBe(0);
 
     const live: number[] = [];
     second.onOutput((_id, _data, seq) => live.push(seq));
     second.write("t1", "again\n");
     await waitFor(() => text(second, "t1").includes("echo:again"), "live output after reattach");
-    expect(live[0]).toBe(seqBefore + 1);
+    expect(seqBefore).toBe(1);
+    expect(live[0]).toBe(1);
 
     expect(await second.shutdownDaemon()).toBe(0);
     await waitFor(() => !isPidAlive(res.pid!), "terminal stopped by shutdown");
@@ -463,6 +465,139 @@ describe("tempest-ptyd", () => {
   });
 });
 
+describe("tempest-ptyd lock and frozen core", () => {
+  let root: string;
+  let dir: string;
+
+  beforeEach(() => {
+    root = mkdtempSync("/tmp/tptyd-");
+    dir = daemonDir(root, "test");
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const infoPid = (): number => {
+    try {
+      return JSON.parse(readFileSync(daemonPaths(dir, BUILD).infoPath, "utf-8")).pid;
+    } catch {
+      return 0;
+    }
+  };
+
+  test("daemons racing for a stale lock leave exactly one, and it is reachable", async () => {
+    const paths = daemonPaths(dir, BUILD);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // A lock left by a daemon that was killed (a pid that cannot exist).
+    writeFileSync(paths.lockPath, String(2 ** 22 + 4321));
+
+    const procs = Array.from({ length: 4 }, () =>
+      Bun.spawn([process.execPath, SCRIPT, "--dir", dir, "--build", BUILD, "--idle-ms", "60000"], {
+        stdio: ["ignore", "ignore", "ignore"],
+      }),
+    );
+    try {
+      await waitFor(
+        () => procs.filter((p) => p.exitCode === null).length === 1 && infoPid() > 0,
+        `one survivor (alive: ${procs.filter((p) => p.exitCode === null).length}, info pid ${infoPid()})`,
+        10_000,
+      );
+      await Bun.sleep(300);
+      const alive = procs.filter((p) => p.exitCode === null);
+      expect(alive).toHaveLength(1);
+      // The survivor is the one the files point at.
+      expect(infoPid()).toBe(alive[0]!.pid);
+      expect(Number(readFileSync(paths.lockPath, "utf-8"))).toBe(alive[0]!.pid);
+      const client = new DaemonBackend({ dir, build: BUILD, scriptPath: null });
+      expect(await client.ensureConnected(false)).toBeTrue();
+      expect(await client.shutdownDaemon()).toBe(0);
+      client.close();
+      await alive[0]!.exited;
+    } finally {
+      for (const p of procs) if (p.exitCode === null) p.kill("SIGKILL");
+    }
+  }, 15_000);
+
+  test("a daemon whose lock was taken over leaves the new owner's files alone", async () => {
+    const daemon = new PtyDaemon({ dir, build: BUILD });
+    expect(await daemon.start()).toBeTrue();
+    const paths = daemonPaths(dir, BUILD);
+    // Another daemon judged this one dead and took the lock.
+    writeFileSync(paths.lockPath, "999999");
+    daemon.stop();
+    expect(existsSync(paths.infoPath)).toBeTrue();
+    expect(readFileSync(paths.lockPath, "utf-8")).toBe("999999");
+  });
+
+  test("the frozen core: what any future Tempest relies on to list and stop this daemon", async () => {
+    const daemon = new PtyDaemon({ dir, build: BUILD, idleExitMs: 60_000 });
+    expect(await daemon.start()).toBeTrue();
+    const paths = daemonPaths(dir, BUILD);
+    try {
+      // On disk: where to find it and how to authenticate.
+      expect(paths.infoPath).toBe(join(dir, `ptyd-${BUILD}.json`));
+      const info = JSON.parse(readFileSync(paths.infoPath, "utf-8"));
+      expect(info.pid).toBe(process.pid);
+      expect(typeof info.token).toBe("string");
+      expect(info.socketPath).toBe(paths.socketPath);
+
+      // Raw frames, written out by hand: u32 BE length | u8 1 | JSON.
+      const responses: any[] = [];
+      const decoder = new FrameDecoder();
+      const socket = await Bun.connect({
+        unix: info.socketPath,
+        socket: {
+          data(_s, data) {
+            for (const frame of decoder.push(data)) responses.push((frame as any).message);
+          },
+        },
+      });
+      const send = (message: object) => {
+        const body = new TextEncoder().encode(JSON.stringify(message));
+        const frame = new Uint8Array(5 + body.byteLength);
+        new DataView(frame.buffer).setUint32(0, 1 + body.byteLength);
+        frame[4] = 1;
+        frame.set(body, 5);
+        socket.write(frame);
+      };
+      const answer = async (rid: number) => {
+        await waitFor(() => responses.some((r) => r.rid === rid), `response ${rid}`);
+        return responses.find((r) => r.rid === rid);
+      };
+
+      send({ t: "req", rid: 1, op: "hello", protocol: PROTOCOL_VERSION, token: info.token, onDisconnect: "keep" });
+      const hello = await answer(1);
+      expect(hello).toMatchObject({ t: "res", ok: true, protocol: PROTOCOL_VERSION, terminals: [] });
+
+      const meta = { kind: "claude", label: "Agent", workspacePath: "/w" };
+      send({ t: "req", rid: 2, op: "spawn", id: "t1", command: ["/bin/cat"], cwd: root, env: ENV, cols: 80, rows: 24, meta });
+      expect((await answer(2)).ok).toBeTrue();
+
+      send({ t: "req", rid: 3, op: "list" });
+      const list = await answer(3);
+      expect(list.ok).toBeTrue();
+      expect(list.terminals).toHaveLength(1);
+      expect(list.terminals[0]).toMatchObject({ id: "t1", meta });
+      expect(typeof list.terminals[0].pid).toBe("number");
+      expect(Number.isNaN(Date.parse(list.terminals[0].startedAt))).toBeFalse();
+
+      send({ t: "req", rid: 4, op: "kill", id: "t1" });
+      expect((await answer(4)).ok).toBeTrue();
+
+      send({ t: "req", rid: 5, op: "nonsense" });
+      expect(await answer(5)).toMatchObject({ ok: false });
+      expect(typeof (await answer(5)).error).toBe("string");
+
+      send({ t: "req", rid: 6, op: "shutdown", killAll: true });
+      expect(await answer(6)).toMatchObject({ ok: true, remaining: 0 });
+      socket.end();
+    } finally {
+      daemon.stop();
+    }
+  });
+});
+
 describe("PtyManager with a daemon backend", () => {
   let root: string;
 
@@ -532,7 +667,23 @@ describe("PtyManager with a daemon backend", () => {
       rows: 24,
     });
     await waitFor(() => text(old, "from-old").includes("old-build"), "old terminal output");
+    const oldHookSocket = old.hookSocketPath;
     old.close();
+
+    // The agent reports something while no app is connected.
+    await new Promise<void>((done) => {
+      void Bun.connect({
+        unix: oldHookSocket,
+        socket: {
+          open(sock) {
+            sock.write(JSON.stringify({ event_type: "stop", pid: spawned.pid }));
+            sock.end();
+          },
+          close: () => done(),
+          data() {},
+        },
+      });
+    });
 
     // A daemon that died without cleaning up must not get in the way.
     const deadPaths = daemonPaths(dir, "dead");
@@ -541,8 +692,12 @@ describe("PtyManager with a daemon backend", () => {
     const options = { dir, build: "new", scriptPath: SCRIPT, idleExitMs: 200, onDisconnect: "keep" as const };
     const manager = new PtyManager();
     manager.setDaemonBackend(new DaemonBackend(options), options);
+    const hooks: Array<{ type: string; replayed: boolean }> = [];
+    manager.onHook((payload, replayed) => hooks.push({ type: JSON.parse(payload).event_type, replayed }));
     try {
       expect(await manager.adoptRunningTerminals()).toEqual(["from-old"]);
+      // What the earlier build's daemon journaled reaches this app too.
+      expect(hooks).toEqual([{ type: "stop", replayed: true }]);
       expect(existsSync(deadPaths.infoPath)).toBeFalse();
       expect(manager.isRunning("from-old")).toBeTrue();
       expect(manager.getPid("from-old")).toBe(spawned.pid!);

@@ -85,7 +85,12 @@ export function App() {
   // Restore session state on startup
   useEffect(() => {
     api.loadSessionState().then((state: any) => {
-      if (!state) return;
+      if (!state) {
+        // Nothing saved, but the backend still waits for this before giving
+        // tabs to sessions that are running without one.
+        api.notifyPaneTreesRestored([]);
+        return;
+      }
       const store = useStore.getState();
 
       // Restore pane trees for each workspace

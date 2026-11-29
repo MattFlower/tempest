@@ -99,9 +99,14 @@ export class PtyManager {
   }
 
   /** Every terminal a daemon is currently hosting for this app. */
-  daemonTerminals(): Array<{ id: string; pid: number; build: string }> {
+  daemonTerminals(): Array<{ id: string; pid: number; build: string; startedAt: number }> {
     return this.allDaemons().flatMap((d) =>
-      d.runningIds().map((id) => ({ id, pid: d.getPid(id)!, build: d.build })),
+      d.runningIds().map((id) => ({
+        id,
+        pid: d.getPid(id)!,
+        build: d.build,
+        startedAt: d.getStartedAt(id) ?? Date.now(),
+      })),
     );
   }
 
@@ -163,12 +168,13 @@ export class PtyManager {
     if (options && this.olderDaemons.length === 0) {
       for (const build of discoverOtherDaemonBuilds(options.dir, options.build)) {
         const older = new DaemonBackend({ ...options, build, scriptPath: null });
+        // Wired before connecting: the hook journal is replayed during connect.
+        this.wireBackend(older);
         if (!(await older.ensureConnected(false))) {
           pruneDeadDaemonFiles(options.dir, build);
           continue;
         }
         this.olderDaemons.push(older);
-        this.wireBackend(older);
         if (this.mcpUpstream) older.setMcpUpstream(this.mcpUpstream.port, this.mcpUpstream.token);
         console.log(`[pty] Attached to daemon from an earlier build (${build})`);
       }
@@ -202,13 +208,12 @@ export class PtyManager {
    */
   async stopAll(): Promise<number> {
     this.local.killAll();
-    let remaining = 0;
-    for (const daemon of this.allDaemons()) {
-      if (!daemon.connected) continue;
-      const left = await daemon.shutdownDaemon();
-      remaining += left < 0 ? 1 : left;
-    }
-    return remaining;
+    const results = await Promise.all(
+      this.allDaemons()
+        .filter((daemon) => daemon.connected)
+        .map((daemon) => daemon.shutdownDaemon()),
+    );
+    return results.reduce((sum, left) => sum + (left < 0 ? 1 : left), 0);
   }
 
   /** Let go of daemon-hosted terminals without stopping them. */
@@ -314,11 +319,21 @@ export class PtyManager {
       // An id the in-process host still holds (running or shutting down) is
       // left to it, so its own error is reported.
       if (daemon && !this.local.isRunning(id) && (await daemon.ensureConnected(true))) {
-        const res = await daemon.spawn(spawnParams);
-        if (res.success || !res.transport) {
-          return { success: res.success, error: res.error };
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const res = await daemon.spawn(spawnParams);
+          if (res.success || !res.transport) {
+            return { success: res.success, error: res.error };
+          }
+          if (res.sent) {
+            // The daemon may have started it before the connection failed;
+            // starting it again here would run the command twice.
+            const recovered = await daemon.recoverSpawn(id);
+            if (recovered) return { success: true };
+          }
+          console.warn(`[pty] Daemon spawn of "${id}" failed (${res.error})`);
+          if (!(await daemon.ensureConnected(false))) break;
         }
-        console.warn(`[pty] Daemon unavailable (${res.error}); starting "${id}" in-process`);
+        console.warn(`[pty] Daemon unavailable; starting "${id}" in-process`);
       }
       const res = this.local.spawn(spawnParams);
       return { success: res.success, error: res.error };

@@ -46,6 +46,12 @@ import {
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const DAEMON_START_TIMEOUT_MS = 5_000;
+/** A daemon that accepts the connection but never answers must not hold up launch for long. */
+const HELLO_TIMEOUT_MS = 3_000;
+/** After a daemon failed to come up, how long before another start is attempted. */
+const START_RETRY_AFTER_MS = 60_000;
+/** RIS: full terminal reset, sent ahead of a replay that replaces what the webview already drew. */
+const TERMINAL_RESET = new Uint8Array([0x1b, 0x63]);
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 const MAX_EXITED_MIRRORS = 32;
 
@@ -142,6 +148,16 @@ interface Mirror {
   exitCode?: number;
   /** Adopted from a running daemon; the ring has not been fetched yet. */
   needsSync?: boolean;
+  /**
+   * Number of the newest chunk handed to output callbacks. The app numbers
+   * what it forwards itself (always contiguous), independent of the daemon's
+   * sequence, so a reconnect that skips output cannot leave a gap.
+   */
+  emitSeq: number;
+  /** When the terminal was started (ms since the epoch). */
+  startedAt: number;
+  /** The connection was lost; live frames are ignored until a fresh replay arrives. */
+  resync?: boolean;
 }
 
 /** What the app needs to know to repaint a terminal it found already running. */
@@ -159,6 +175,17 @@ interface PendingRequest {
   resolve: (res: DaemonResponse) => void;
   timer: ReturnType<typeof setTimeout>;
   replay?: { seq: number; data: Uint8Array };
+  /**
+   * Runs synchronously when the response frame is decoded, before any later
+   * frame in the same read. State that later frames depend on (a new
+   * terminal's mirror, a replay) must be applied here, not after `await`.
+   */
+  apply?: (res: DaemonResponse) => void;
+}
+
+interface RequestOptions {
+  apply?: (res: DaemonResponse) => void;
+  timeoutMs?: number;
 }
 
 type DaemonSocket = { write(data: Uint8Array): number; end(): void };
@@ -173,6 +200,15 @@ export class DaemonBackend {
   private hookCallbacks: HookCallback[] = [];
   /** Number of the newest hook event handed to callbacks. */
   private lastHookEvent = 0;
+  /** Which daemon process `lastHookEvent` counts for; a new daemon numbers from 1 again. */
+  private daemonIdentity: string | null = null;
+  /** The handshake completed on the current socket. */
+  private established = false;
+  /** Ids the daemon reported in the latest handshake. */
+  private helloTerminalIds = new Set<string>();
+  /** Do not try to start a daemon again before this time. */
+  private noStartUntil = 0;
+  private syncs = new Map<string, Promise<AdoptedTerminalState | null>>();
   /** App-owned metadata of terminals found running at connect, as the daemon stored it. */
   private adoptedMeta = new Map<string, unknown>();
   /** The daemon's MCP front door: what agents it hosts are told to connect to. */
@@ -253,7 +289,7 @@ export class DaemonBackend {
   }
 
   get connected(): boolean {
-    return this.socket !== null;
+    return this.established;
   }
 
   /**
@@ -261,25 +297,38 @@ export class DaemonBackend {
    * `startIfMissing` is set. Never throws; false means "use the in-process
    * fallback".
    */
-  ensureConnected(startIfMissing: boolean): Promise<boolean> {
-    if (this.socket) return Promise.resolve(true);
-    if (this.closing) return Promise.resolve(false);
-    if (!this.connecting) {
-      this.connecting = this.connect(startIfMissing)
-        .catch((err) => {
-          console.warn("[pty-daemon] connect failed:", err);
-          return false;
-        })
-        .finally(() => {
-          this.connecting = null;
-        });
+  async ensureConnected(startIfMissing: boolean): Promise<boolean> {
+    if (this.established) return true;
+    if (this.closing) return false;
+    if (this.connecting) {
+      // An attempt in flight may be one that does not start a daemon (a
+      // reconnect, or adoption at launch); if it fails, make our own.
+      if (await this.connecting) return true;
+      if (!startIfMissing || this.closing) return false;
+      return this.ensureConnected(startIfMissing);
     }
-    return this.connecting;
+    return this.track(this.connect(startIfMissing));
+  }
+
+  private track(attempt: Promise<boolean>): Promise<boolean> {
+    const tracked: Promise<boolean> = attempt
+      .catch((err) => {
+        console.warn("[pty-daemon] connect failed:", err);
+        return false;
+      })
+      .finally(() => {
+        if (this.connecting === tracked) this.connecting = null;
+      });
+    this.connecting = tracked;
+    return tracked;
   }
 
   private async connect(startIfMissing: boolean): Promise<boolean> {
     if (await this.tryConnect()) return true;
     if (!startIfMissing || !this.options.scriptPath) return false;
+    // A daemon that would not start a moment ago will not start now either;
+    // do not make every new terminal wait for it.
+    if (Date.now() < this.noStartUntil) return false;
 
     this.startDaemon();
     const deadline = Date.now() + DAEMON_START_TIMEOUT_MS;
@@ -287,6 +336,7 @@ export class DaemonBackend {
       await Bun.sleep(50);
       if (await this.tryConnect()) return true;
     }
+    this.noStartUntil = Date.now() + START_RETRY_AFTER_MS;
     console.warn(`[pty-daemon] daemon did not come up; see ${this.paths.logPath}`);
     return false;
   }
@@ -334,13 +384,18 @@ export class DaemonBackend {
     this.writer = new FrameWriter(socket);
     this.decoder = new FrameDecoder();
 
-    const hello = await this.request({
-      op: "hello",
-      protocol: PROTOCOL_VERSION,
-      token: info.token,
-      client: { pid: process.pid },
-      onDisconnect: this.options.onDisconnect ?? "kill",
-    });
+    this.incompatible = null;
+    const hello = await this.request(
+      {
+        op: "hello",
+        protocol: PROTOCOL_VERSION,
+        token: info.token,
+        client: { pid: process.pid },
+        onDisconnect: this.options.onDisconnect ?? "kill",
+      },
+      { timeoutMs: HELLO_TIMEOUT_MS },
+    );
+    if (this.socket !== socket) return false;
     if (!hello.ok) {
       console.warn(`[pty-daemon] handshake rejected: ${hello.error}`);
       this.dropSocket(socket);
@@ -351,6 +406,7 @@ export class DaemonBackend {
       // terminals can still be shown and stopped. They are not adopted.
       const terminals = (hello.terminals as TerminalDescriptor[] | undefined) ?? [];
       this.incompatible = { protocol: Number(hello.protocol), terminals };
+      this.established = true;
       console.warn(
         `[pty-daemon] daemon ${this.options.build} speaks protocol ${String(hello.protocol)}; ` +
           `${terminals.length} terminal(s) can be stopped but not attached`,
@@ -358,9 +414,15 @@ export class DaemonBackend {
       return true;
     }
 
-    for (const terminal of (hello.terminals as TerminalDescriptor[] | undefined) ?? []) {
-      this.adopt(terminal);
+    // A different daemon process numbers its hook events from 1 again.
+    const identity = `${info.pid}:${info.startedAt}`;
+    if (identity !== this.daemonIdentity) {
+      this.daemonIdentity = identity;
+      this.lastHookEvent = 0;
     }
+    const held = (hello.terminals as TerminalDescriptor[] | undefined) ?? [];
+    this.helloTerminalIds = new Set(held.map((t) => t.id));
+    for (const terminal of held) this.adopt(terminal);
     const mcp = hello.mcp as { port?: unknown; secret?: unknown } | undefined;
     this.mcp =
       typeof mcp?.port === "number" && typeof mcp.secret === "string"
@@ -368,6 +430,8 @@ export class DaemonBackend {
         : null;
     if (this.mcpUpstream) this.post({ op: "mcpUpstream", ...this.mcpUpstream });
     await this.replayHookJournal();
+    if (this.socket !== socket) return false;
+    this.established = true;
     console.log(`[pty-daemon] connected to daemon pid ${info.pid} (${this.options.build})`);
     return true;
   }
@@ -455,11 +519,18 @@ export class DaemonBackend {
     const ring = new OutputRing();
     ring.seq = terminal.seq;
     this.forgetExited(terminal.id);
-    this.mirrors.set(terminal.id, { pid: terminal.pid, ring, running: true, needsSync: true });
+    this.mirrors.set(terminal.id, {
+      pid: terminal.pid,
+      ring,
+      running: true,
+      needsSync: true,
+      emitSeq: 0,
+      startedAt: Date.parse(terminal.startedAt) || Date.now(),
+    });
     if (terminal.meta !== undefined) this.adoptedMeta.set(terminal.id, terminal.meta);
   }
 
-  private request(req: DaemonRequest): Promise<DaemonResponse> {
+  private request(req: DaemonRequest, options: RequestOptions = {}): Promise<DaemonResponse> {
     return new Promise<DaemonResponse>((resolvePromise) => {
       const writer = this.writer;
       if (!writer) {
@@ -470,8 +541,8 @@ export class DaemonBackend {
       const timer = setTimeout(() => {
         this.pending.delete(rid);
         resolvePromise({ t: "res", rid, ok: false, error: "daemon request timed out", transport: true });
-      }, REQUEST_TIMEOUT_MS);
-      this.pending.set(rid, { resolve: resolvePromise, timer });
+      }, options.timeoutMs ?? REQUEST_TIMEOUT_MS);
+      this.pending.set(rid, { resolve: resolvePromise, timer, apply: options.apply });
       writer.send(encodeJsonFrame({ t: "req", rid, ...req }));
     });
   }
@@ -493,11 +564,11 @@ export class DaemonBackend {
     for (const frame of frames) {
       if (frame.type === FRAME_OUTPUT) {
         const mirror = this.mirrors.get(frame.id);
-        if (!mirror) continue;
+        if (!mirror || mirror.resync) continue;
         // A replay may already cover this chunk.
         if (frame.seq <= mirror.ring.seq) continue;
         mirror.ring.append(frame.data, frame.seq);
-        for (const cb of this.outputCallbacks) cb(frame.id, frame.data, frame.seq);
+        this.emit(frame.id, mirror, frame.data);
       } else if (frame.type === FRAME_REPLAY) {
         const pending = this.pending.get(frame.rid);
         if (pending) pending.replay = { seq: frame.seq, data: frame.data };
@@ -509,6 +580,11 @@ export class DaemonBackend {
           this.pending.delete(message.rid);
           clearTimeout(pending.timer);
           if (pending.replay) message.replay = pending.replay;
+          try {
+            pending.apply?.(message);
+          } catch (err) {
+            console.warn("[pty-daemon] failed to apply daemon response:", err);
+          }
           pending.resolve(message);
         } else if (message.t === "ev" && message.ev === "exit") {
           this.markExited(message.id, message.code);
@@ -519,6 +595,11 @@ export class DaemonBackend {
         }
       }
     }
+  }
+
+  private emit(id: string, mirror: Mirror, data: Uint8Array): void {
+    const seq = ++mirror.emitSeq;
+    for (const cb of this.outputCallbacks) cb(id, data, seq);
   }
 
   private markExited(id: string, code: number): void {
@@ -556,28 +637,141 @@ export class DaemonBackend {
       pending.resolve({ t: "res", rid, ok: false, error: "daemon connection closed", transport: true });
     }
     this.pending.clear();
-    if (this.closing) return;
+    const wasEstablished = this.established;
+    this.established = false;
+    // A socket that never finished its handshake is the business of whoever
+    // was connecting it.
+    if (this.closing || !wasEstablished) return;
 
-    // The daemon held the PTY masters; with the connection gone we can no
-    // longer reach those terminals, so report them as exited.
-    console.warn("[pty-daemon] lost connection to daemon");
-    for (const [id, mirror] of this.mirrors) {
-      if (mirror.running) this.markExited(id, -1);
+    // The daemon may well be alive (it drops a client that falls too far
+    // behind) and still hold every terminal, so try once to get back to it
+    // before reporting anything as exited.
+    console.warn("[pty-daemon] lost connection to daemon; reconnecting");
+    for (const mirror of this.mirrors.values()) {
+      if (mirror.running) mirror.resync = true;
     }
+    void this.track(this.reconnect());
   }
 
-  async spawn(params: PtySpawnParams): Promise<PtySpawnResult & { transport?: boolean }> {
+  private async reconnect(): Promise<boolean> {
+    const ok = (await this.tryConnect().catch(() => false)) && !this.incompatible;
+    for (const [id, mirror] of this.mirrors) {
+      if (!mirror.running || !mirror.resync) continue;
+      if (!ok || !this.helloTerminalIds.has(id)) {
+        // The daemon is gone, or the terminal ended while we were away.
+        mirror.resync = false;
+        this.markExited(id, -1);
+        continue;
+      }
+      void this.fetchReplay(id, mirror, "ifMissed");
+    }
+    if (!ok) console.warn("[pty-daemon] daemon is gone; its terminals are reported as exited");
+    return ok;
+  }
+
+  /**
+   * Fetch the daemon's ring for a terminal into its mirror. `emit` says
+   * whether the replay is also pushed to output callbacks (after a terminal
+   * reset): never, when output was missed, or always.
+   */
+  private async fetchReplay(
+    id: string,
+    mirror: Mirror,
+    emit: "never" | "ifMissed" | "always",
+  ): Promise<AdoptedTerminalState | null> {
+    let state: AdoptedTerminalState | null = null;
+    await this.request(
+      { op: "attach", id },
+      {
+        apply: (res) => {
+          mirror.resync = false;
+          if (!res.ok) return;
+          const replay = res.replay as { seq: number; data: Uint8Array } | undefined;
+          const truncated = res.truncated === true;
+          const missed = !!replay && replay.seq > mirror.ring.seq;
+          // Live frames may have raced ahead of the snapshot; keep whichever is newer.
+          if (replay && replay.seq >= mirror.ring.seq) {
+            mirror.ring.reset(replay.data, replay.seq, truncated);
+          }
+          state = {
+            truncated,
+            altScreen: res.altScreen === true,
+            cols: typeof res.cols === "number" ? res.cols : undefined,
+            rows: typeof res.rows === "number" ? res.rows : undefined,
+          };
+          if (!replay || emit === "never" || (emit === "ifMissed" && !missed)) return;
+          const data = new Uint8Array(TERMINAL_RESET.byteLength + replay.data.byteLength);
+          data.set(TERMINAL_RESET, 0);
+          data.set(replay.data, TERMINAL_RESET.byteLength);
+          this.emit(id, mirror, data);
+          // A full-screen program whose earlier output is gone only repaints
+          // when its size changes.
+          if (state.altScreen && truncated && state.cols && state.rows && state.rows > 1) {
+            this.post({ op: "resize", id, cols: state.cols, rows: state.rows - 1 });
+            this.post({ op: "resize", id, cols: state.cols, rows: state.rows });
+          }
+        },
+      },
+    );
+    mirror.resync = false;
+    return state;
+  }
+
+  /**
+   * `sent` on a transport failure means the request may have reached the
+   * daemon: the terminal could be running there (see `recoverSpawn`).
+   */
+  async spawn(
+    params: PtySpawnParams,
+  ): Promise<PtySpawnResult & { transport?: boolean; sent?: boolean }> {
     if (this.incompatible) {
       return { success: false, error: "daemon protocol mismatch", transport: true };
     }
-    const res = await this.request({ op: "spawn", ...params });
+    const sent = this.writer !== null;
+    const res = await this.request(
+      { op: "spawn", ...params },
+      {
+        // The terminal's first output, even its exit, can follow the
+        // response in the same read.
+        apply: (r) => {
+          if (!r.ok) return;
+          this.forgetExited(params.id);
+          this.mirrors.set(params.id, {
+            pid: Number(r.pid),
+            ring: new OutputRing(),
+            running: true,
+            emitSeq: 0,
+            startedAt: Date.now(),
+          });
+        },
+      },
+    );
     if (!res.ok) {
-      return { success: false, error: res.error ?? "spawn failed", transport: res.transport === true };
+      const transport = res.transport === true;
+      return { success: false, error: res.error ?? "spawn failed", transport, sent: transport && sent };
     }
-    const pid = Number(res.pid);
-    this.forgetExited(params.id);
-    this.mirrors.set(params.id, { pid, ring: new OutputRing(), running: true });
-    return { success: true, pid };
+    return { success: true, pid: Number(res.pid) };
+  }
+
+  /**
+   * After a spawn whose outcome is unknown (the connection dropped or the
+   * request timed out), find out whether the daemon started the terminal. If
+   * it did, take it over and push what it has printed so far; null means the
+   * daemon does not have it (or cannot be reached).
+   */
+  async recoverSpawn(id: string): Promise<PtySpawnResult | null> {
+    if (!(await this.ensureConnected(false)) || this.incompatible) return null;
+    let mirror = this.mirrors.get(id);
+    if (!mirror?.running) {
+      const terminal = (await this.listTerminals()).find((t) => t.id === id);
+      if (!terminal) return null;
+      this.adopt(terminal);
+      mirror = this.mirrors.get(id);
+      if (!mirror?.running) return null;
+    }
+    mirror.needsSync = false;
+    await this.fetchReplay(id, mirror, "always");
+    return { success: true, pid: mirror.pid };
   }
 
   /**
@@ -586,21 +780,22 @@ export class DaemonBackend {
    * terminal's state the first time, and null when there was nothing to do.
    */
   async syncAdopted(id: string): Promise<AdoptedTerminalState | null> {
+    const inFlight = this.syncs.get(id);
+    if (inFlight) {
+      // Someone else is fetching the ring; wait so the caller reads it whole.
+      await inFlight;
+      return null;
+    }
     const mirror = this.mirrors.get(id);
     if (!mirror?.needsSync) return null;
     mirror.needsSync = false;
-    const res = await this.request({ op: "attach", id });
-    if (!res.ok) return null;
-    const replay = res.replay as { seq: number; data: Uint8Array } | undefined;
-    const truncated = res.truncated === true;
-    // Live frames may have raced ahead of the snapshot; keep whichever is newer.
-    if (replay && replay.seq >= mirror.ring.seq) mirror.ring.reset(replay.data, replay.seq, truncated);
-    return {
-      truncated,
-      altScreen: res.altScreen === true,
-      cols: typeof res.cols === "number" ? res.cols : undefined,
-      rows: typeof res.rows === "number" ? res.rows : undefined,
-    };
+    const sync = this.fetchReplay(id, mirror, "never");
+    this.syncs.set(id, sync);
+    try {
+      return await sync;
+    } finally {
+      this.syncs.delete(id);
+    }
   }
 
   write(id: string, data: string): void {
@@ -638,6 +833,10 @@ export class DaemonBackend {
     return mirror?.running ? mirror.pid : undefined;
   }
 
+  getStartedAt(id: string): number | undefined {
+    return this.mirrors.get(id)?.startedAt;
+  }
+
   findTerminalByPid(pid: number): string | undefined {
     for (const [id, mirror] of this.mirrors) {
       if (mirror.running && mirror.pid === pid) return id;
@@ -652,7 +851,7 @@ export class DaemonBackend {
   getBufferedOutput(id: string): { data: Uint8Array; seq: number } | null {
     const mirror = this.mirrors.get(id);
     if (!mirror) return null;
-    return { data: mirror.ring.snapshot(), seq: mirror.ring.seq };
+    return { data: mirror.ring.snapshot(), seq: mirror.emitSeq };
   }
 
   runningIds(): string[] {

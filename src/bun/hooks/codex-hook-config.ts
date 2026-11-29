@@ -36,7 +36,9 @@ export const CODEX_HOOK_EVENTS: ReadonlyArray<readonly [string, string, string?]
 
 /** Env var the MCP bearer token is passed in, so it stays out of argv. */
 export const CODEX_MCP_TOKEN_ENV = "TEMPEST_MCP_TOKEN";
-export const CODEX_MCP_SERVER_NAME = "tempest-webpage";
+export const CODEX_MCP_SERVER_NAME = "tempest";
+/** Must exceed `wait_for_agent`'s 300s max timeout (Codex's default is 60s). */
+export const CODEX_MCP_TOOL_TIMEOUT_SEC = 360;
 
 const HOOK_TIMEOUT_SEC = 10;
 // Codex clamps SessionEnd / Interrupt hook timeouts to 3s and warns above that.
@@ -99,13 +101,18 @@ export function buildCodexHooksToml(
 }
 
 /**
- * Inline-TOML value for `-c mcp_servers.tempest-webpage=<value>`: Tempest's
+ * Inline-TOML value for `-c mcp_servers.tempest=<value>`: Tempest's
  * streamable-HTTP MCP server, authenticated with a bearer token read from
  * the CODEX_MCP_TOKEN_ENV environment variable.
  */
-export function buildCodexMcpServerToml(mcpPort: number, workspaceKey: string): string {
-  const url = `http://127.0.0.1:${mcpPort}/mcp/${encodeURIComponent(workspaceKey)}`;
-  return `{url=${tomlString(url)},bearer_token_env_var=${tomlString(CODEX_MCP_TOKEN_ENV)}}`;
+export function buildCodexMcpServerToml(
+  mcpPort: number,
+  workspaceKey: string,
+  agentId?: string,
+): string {
+  const baseUrl = `http://127.0.0.1:${mcpPort}/mcp/${encodeURIComponent(workspaceKey)}`;
+  const url = agentId ? `${baseUrl}/${encodeURIComponent(agentId)}` : baseUrl;
+  return `{url=${tomlString(url)},bearer_token_env_var=${tomlString(CODEX_MCP_TOKEN_ENV)},tool_timeout_sec=${CODEX_MCP_TOOL_TIMEOUT_SEC}}`;
 }
 
 const PROBE_TIMEOUT_MS = 10_000;

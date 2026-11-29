@@ -150,6 +150,17 @@ export interface McpToolConfig {
   showWebpage?: boolean;
   showMermaidDiagram?: boolean;
   showMarkdown?: boolean;
+  agentControl?: boolean;
+}
+
+/** True when at least one Tempest MCP tool is enabled (undefined fields default to enabled). */
+export function isMcpEnabled(mcpTools?: McpToolConfig): boolean {
+  return (
+    mcpTools?.showWebpage !== false
+    || mcpTools?.showMermaidDiagram !== false
+    || mcpTools?.showMarkdown !== false
+    || mcpTools?.agentControl !== false
+  );
 }
 
 /** Per-language overrides for the formatter system. Any field left
@@ -1130,4 +1141,26 @@ export interface LspCodeAction {
   isPreferred?: boolean;
   edit?: LspWorkspaceEdit;
   command?: LspCommand;
+}
+
+// --- Agent Inbox (Pending Deferred Replies) ---
+
+export interface AgentPendingMessageView {
+  id: string;
+  fromAgentId?: string;
+  fromKind?: string;
+  fromWorkspaceName?: string;
+  text: string;
+  receivedAt: string;
+  status: "queued" | "held";
+}
+
+export interface AgentInboxState {
+  terminalId: string;
+  /** Monotonic per-terminal state version so stale hydration snapshots never overwrite newer pushes. */
+  version: number;
+  pendingCount: number;
+  userTyping: boolean;
+  reason?: "typing" | "working" | "needs_input" | "held";
+  messages: AgentPendingMessageView[];
 }

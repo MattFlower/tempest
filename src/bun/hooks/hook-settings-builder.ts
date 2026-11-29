@@ -1,4 +1,4 @@
-import { mkdir, unlink, stat } from "node:fs/promises";
+import { chmod, mkdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { TEMPEST_DIR } from "../config/paths";
 
@@ -89,6 +89,7 @@ export class HookSettingsBuilder {
     channelScriptPath?: string,
     workspaceName?: string,
     channelWorkspaceKey?: string,
+    settingsDir?: string,
   ): Promise<string> {
     const json = this.buildSettingsJSON(
       hookBinaryPath,
@@ -97,7 +98,7 @@ export class HookSettingsBuilder {
       workspaceName,
       channelWorkspaceKey,
     );
-    const dir = TEMPEST_DIR;
+    const dir = settingsDir ?? TEMPEST_DIR;
     await mkdir(dir, { recursive: true });
 
     const hasher = new Bun.CryptoHasher("sha256");
@@ -113,17 +114,21 @@ export class HookSettingsBuilder {
     return path;
   }
 
-  /** Write an MCP config file for use with `claude --mcp-config`. */
+  /** Write a private `0600` MCP config file for use with `claude --mcp-config`. */
   static async writeMcpConfigFile(
     mcpPort: number,
     mcpToken: string,
     workspaceKey: string,
+    settingsDir?: string,
+    agentId?: string,
   ): Promise<string> {
+    const baseUrl = `http://127.0.0.1:${mcpPort}/mcp/${encodeURIComponent(workspaceKey)}`;
+    const url = agentId ? `${baseUrl}/${encodeURIComponent(agentId)}` : baseUrl;
     const config = {
       mcpServers: {
-        "tempest-webpage": {
+        tempest: {
           type: "http",
-          url: `http://127.0.0.1:${mcpPort}/mcp/${encodeURIComponent(workspaceKey)}`,
+          url,
           headers: {
             Authorization: `Bearer ${mcpToken}`,
           },
@@ -132,7 +137,7 @@ export class HookSettingsBuilder {
     };
 
     const json = JSON.stringify(config, null, 2);
-    const dir = TEMPEST_DIR;
+    const dir = settingsDir ?? TEMPEST_DIR;
     await mkdir(dir, { recursive: true });
 
     const hasher = new Bun.CryptoHasher("sha256");
@@ -140,37 +145,40 @@ export class HookSettingsBuilder {
     const hash = hasher.digest("hex").slice(0, 12);
     const path = join(dir, `mcp-${hash}.json`);
 
-    const file = Bun.file(path);
-    if (!(await file.exists())) {
-      await Bun.write(path, json);
-    }
+    // Always write atomically with 0600 permissions so the bearer token is
+    // never world-readable (and tighten any pre-existing file with matching hash).
+    const tmpPath = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+    await writeFile(tmpPath, json, { mode: 0o600 });
+    await chmod(tmpPath, 0o600);
+    await rename(tmpPath, path);
 
     return path;
   }
 
-  /** Remove legacy UUID-named settings files and stale hash-based files. */
-  static async cleanupStaleSettingsFiles(): Promise<void> {
-    const dir = TEMPEST_DIR;
-    const glob = new Bun.Glob("settings-*.json");
+  /** Remove legacy UUID-named settings files and stale hash-based settings/MCP files. */
+  static async cleanupStaleSettingsFiles(dir: string = TEMPEST_DIR): Promise<void> {
     const uuidPattern = /^settings-[0-9a-f]{8}-[0-9a-f]{4}-/;
     const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
 
-    for await (const name of glob.scan({ cwd: dir, onlyFiles: true })) {
-      const fullPath = join(dir, name);
+    for (const pattern of ["settings-*.json", "mcp-*.json"]) {
+      const glob = new Bun.Glob(pattern);
+      for await (const name of glob.scan({ cwd: dir, onlyFiles: true })) {
+        const fullPath = join(dir, name);
 
-      // Always remove old UUID-based files (legacy cleanup)
-      if (uuidPattern.test(name)) {
-        try { await unlink(fullPath); } catch {}
-        continue;
-      }
-
-      // For hash-based files, remove if older than 7 days
-      try {
-        const s = await stat(fullPath);
-        if (Date.now() - s.mtimeMs > sevenDaysMs) {
-          await unlink(fullPath);
+        // Always remove old UUID-based files (legacy cleanup)
+        if (uuidPattern.test(name)) {
+          try { await unlink(fullPath); } catch {}
+          continue;
         }
-      } catch {}
+
+        // For hash-based files, remove if older than 7 days
+        try {
+          const s = await stat(fullPath);
+          if (Date.now() - s.mtimeMs > sevenDaysMs) {
+            await unlink(fullPath);
+          }
+        } catch {}
+      }
     }
   }
 

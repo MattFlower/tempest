@@ -264,7 +264,7 @@ describe("SessionManager.buildCodexCommand", () => {
     const workspaceKey = createHash("sha256").update(tmpRoot).digest("hex").slice(0, 16);
     expect(cmd).toContain(
       shellQuote(
-        `mcp_servers.tempest-webpage={url="http://127.0.0.1:4242/mcp/${workspaceKey}",bearer_token_env_var="TEMPEST_MCP_TOKEN"}`,
+        `mcp_servers.tempest={url="http://127.0.0.1:4242/mcp/${workspaceKey}",bearer_token_env_var="TEMPEST_MCP_TOKEN",tool_timeout_sec=360}`,
       ),
     );
     expect(cmd.startsWith(`TEMPEST_MCP_TOKEN=${shellQuote("s3cr3t-token")} exec `)).toBe(true);
@@ -565,8 +565,8 @@ describe("SessionManager.buildAntigravityCommand", () => {
       `stop ${shellQuote(HookSettingsBuilder.socketPath)} antigravity`,
     );
     const mcp = JSON.parse(readFileSync(join(injectionDir, ".agents", "mcp_config.json"), "utf8"));
-    expect(mcp.mcpServers["tempest-webpage"].url).toBe(`http://127.0.0.1:4567/mcp/${workspaceKey}`);
-    expect(mcp.mcpServers["tempest-webpage"].headers.Authorization).toBe("Bearer s3cr3t-token");
+    expect(mcp.mcpServers["tempest"].url).toBe(`http://127.0.0.1:4567/mcp/${workspaceKey}`);
+    expect(mcp.mcpServers["tempest"].headers.Authorization).toBe("Bearer s3cr3t-token");
   });
 
   it("launches without hooks when the hook directory would become agy's working directory", async () => {
@@ -603,5 +603,102 @@ describe("SessionManager.buildAntigravityCommand", () => {
     ).command[2]!;
     expect(cmd).toContain(shellQuote("-p"));
     expect(cmd.indexOf(shellQuote("--model"))).toBeLessThan(cmd.indexOf(shellQuote("Inspect scheduled run")));
+  });
+
+  it("appends interactive --model, --effort, and --prompt-interactive after user args", async () => {
+    const res = await manager({ antigravityArgs: ["--model", "default-m"] }).buildAntigravityCommand({
+      workspacePath,
+      withHooks: true,
+      model: "pro",
+      effort: "high",
+      prompt: "Review this change",
+    });
+    const cmd = res.command[2]!;
+    expect(res.hooksActive).toBe(true);
+    expect(cmd).toContain(shellQuote("--model"));
+    expect(cmd).toContain(shellQuote("pro"));
+    expect(cmd).toContain(shellQuote("--effort"));
+    expect(cmd).toContain(shellQuote("high"));
+    expect(cmd).toContain(shellQuote("--prompt-interactive"));
+    expect(cmd).toContain(shellQuote("Review this change"));
+    expect(cmd.indexOf(shellQuote("default-m"))).toBeLessThan(cmd.indexOf(shellQuote("pro")));
+  });
+});
+
+describe("SessionManager interactive prompt, model, and effort flags", () => {
+  it("passes --model, --effort, and -- <prompt> to Claude after claudeArgs", async () => {
+    mkdirSync(tmpRoot, { recursive: true });
+    const manager = new SessionManager({
+      workspaceRoot: tmpRoot,
+      claudePath: "/bin/echo",
+      claudeArgs: ["--dangerously-skip-permissions"],
+    });
+    const res = await manager.buildClaudeCommand({
+      workspacePath: tmpRoot,
+      resume: false,
+      withHooks: false,
+      planMode: true,
+      model: "opus",
+      effort: "max",
+      prompt: "--not-a-flag review",
+    });
+    const cmd = res.command[2]!;
+    expect(cmd).toContain(shellQuote("--permission-mode"));
+    expect(cmd).toContain(shellQuote("plan"));
+    expect(cmd).toContain(shellQuote("--model"));
+    expect(cmd).toContain(shellQuote("opus"));
+    expect(cmd).toContain(shellQuote("--effort"));
+    expect(cmd).toContain(shellQuote("max"));
+    expect(cmd).toContain(`${shellQuote("--")} ${shellQuote("--not-a-flag review")}`);
+  });
+
+  it("passes --model, -c model_reasoning_effort, and -- <prompt> to Codex and reports hooksActive", async () => {
+    mkdirSync(tmpRoot, { recursive: true });
+    const manager = new SessionManager(
+      {
+        workspaceRoot: tmpRoot,
+        claudeArgs: [],
+        codexPath: "/bin/echo",
+        codexArgs: [],
+      },
+      null,
+      async () => null,
+    );
+    const res = await manager.buildCodexCommand({
+      workspacePath: tmpRoot,
+      withHooks: true,
+      model: "gpt-5",
+      effort: "high",
+      prompt: "Audit security",
+    });
+    const cmd = res.command[2]!;
+    expect(res.hooksActive).toBe(false);
+    expect(res.hooksDisabledReason).toBeTruthy();
+    expect(cmd).toContain(shellQuote("--model"));
+    expect(cmd).toContain(shellQuote("gpt-5"));
+    expect(cmd).toContain(shellQuote('model_reasoning_effort="high"'));
+    expect(cmd).toContain(`${shellQuote("--")} ${shellQuote("Audit security")}`);
+  });
+
+  it("passes --model, --thinking, and -- <prompt> to Pi", async () => {
+    mkdirSync(tmpRoot, { recursive: true });
+    const manager = new SessionManager({
+      workspaceRoot: tmpRoot,
+      claudeArgs: [],
+      piPath: "/bin/echo",
+      piArgs: [],
+    });
+    const res = await manager.buildPiCommand({
+      workspacePath: tmpRoot,
+      model: "anthropic/claude-sonnet",
+      effort: "medium",
+      prompt: "Explain module",
+    });
+    const cmd = res.command[2]!;
+    expect(cmd).toContain(shellQuote("--model"));
+    expect(cmd).toContain(shellQuote("anthropic/claude-sonnet"));
+    expect(cmd).toContain(shellQuote("--thinking"));
+    expect(cmd).toContain(shellQuote("medium"));
+    expect(cmd).toContain(`${shellQuote("--")} ${shellQuote("Explain module")}`);
   });
 });

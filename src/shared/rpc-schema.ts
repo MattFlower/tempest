@@ -5,6 +5,7 @@
 
 import type {
   ActivityState,
+  AgentInboxState,
   AppConfig,
   BinaryStatus,
   Bookmark,
@@ -21,6 +22,7 @@ import type {
   LatencyStats,
   NetworkInterface,
   PaneNodeState,
+  PaneTabKind,
   RepoSettings,
   ScheduledTask,
   ScheduledTaskDraft,
@@ -84,8 +86,21 @@ export interface BunRequests {
       env?: Record<string, string>;
       cols: number;
       rows: number;
+      workspacePath?: string;
+      kind?: string;
     };
     response: { success: boolean; error?: string };
+  };
+  attachTerminal: {
+    params: { id: string; cols: number; rows: number };
+    response: {
+      success: boolean;
+      replayBase64?: string;
+      seq?: number;
+      exited?: boolean;
+      exitCode?: number;
+      error?: string;
+    };
   };
   resizeTerminal: {
     params: { id: string; cols: number; rows: number };
@@ -116,6 +131,7 @@ export interface BunRequests {
       withChannel?: boolean;
       withMcp?: boolean;
       mcpPort?: number;
+      terminalId?: string;
       workspaceName?: string;
       planMode?: boolean;
     };
@@ -136,6 +152,7 @@ export interface BunRequests {
       resume?: boolean;
       withHooks?: boolean;
       withMcp?: boolean;
+      terminalId?: string;
     };
     response: { command: string[] };
   };
@@ -146,6 +163,7 @@ export interface BunRequests {
       resume?: boolean;
       withHooks?: boolean;
       withMcp?: boolean;
+      terminalId?: string;
     };
     response: { command: string[] };
   };
@@ -1163,6 +1181,20 @@ export interface BunRequests {
     params: { filePath: string; workspacePath?: string };
     response: EditorconfigSettings;
   };
+
+  // Agent inbox (deferred / queued incoming agent messages)
+  getAgentPendingMessages: {
+    params: { terminalId: string };
+    response: AgentInboxState;
+  };
+  deliverAgentPendingMessages: {
+    params: { terminalId: string; messageId?: string };
+    response: { deliveredCount: number };
+  };
+  dismissAgentPendingMessages: {
+    params: { terminalId: string; messageId?: string };
+    response: { dismissedCount: number };
+  };
 }
 
 // --- Bun-side messages (Webview fires these, no response) ---
@@ -1205,6 +1237,17 @@ export interface WebviewMessages {
   scriptOutput: { runId: string; data: string };
   scriptExit: { runId: string; exitCode: number };
   selectWorkspace: { workspacePath: string };
+  openTerminalTab: {
+    workspacePath: string;
+    tab: {
+      id: string;
+      kind: PaneTabKind;
+      label: string;
+      terminalId: string;
+      prestarted: boolean;
+    };
+    focus?: boolean;
+  };
   showWebpage: {
     title: string;
     filePath: string;
@@ -1229,4 +1272,25 @@ export interface WebviewMessages {
   lspDiagnostics: { uri: string; diagnostics: LspDiagnostic[] };
   lspServerStateChanged: { state: LspServerState };
   lspMemoryUpdate: { samples: LspMemorySample[] };
+  agentInboxChanged: AgentInboxState;
+}
+
+// --- Webview-side requests (Bun calls these and awaits a response) ---
+
+export interface WebviewRequests {
+  getTerminalScrollback: {
+    params: void;
+    response: {
+      entries: Array<{ terminalId: string; scrollback: string; cwd?: string }>;
+    };
+  };
+  readTerminalOutput: {
+    params: { terminalId: string; lines: number; raw?: boolean };
+    response: {
+      ok: boolean;
+      lines?: string[];
+      text?: string;
+      error?: string;
+    };
+  };
 }

@@ -32,6 +32,7 @@ Grab the latest `Tempest.dmg` or `Tempest.zip` from the [GitHub Releases](https:
 
 - **AI Context in VCS** -- Diff panel shows which agent edited each file and why, fanned out across all three providers.
 - **Plan mode + permission prompts** for Claude; per-session MCP injection (`show_webpage`, `show_mermaid_diagram`, `show_markdown`) lets agents render visuals into a side pane.
+- **Agent control CLI (`tempest`)** -- On `PATH` inside every Tempest terminal with no setup. Lets agents (and scripts) create workspaces, launch Claude/Codex/Pi/Antigravity tabs (with `--model`, `--effort`, and Claude `--plan-mode`), exchange two-way messages (`send` / `reply`), wait for completion or questions (`wait`), and read output (`read`) over a local-only `0600` Unix socket. Run `tempest --skill` for the agent-readable manual.
 
 ### Editor with managed LSP
 
@@ -108,10 +109,33 @@ bun run dev
 
 | Command | Description |
 |---|---|
-| `bun run dev` | Build CSS and start the app in dev mode |
+| `bun run dev` | Build CSS + CLI and start the app in dev mode |
 | `bun run build:release` | Build a release (stable) bundle |
 | `bun run build:css` | Rebuild Tailwind CSS only |
+| `bun run build:cli` | Rebuild the bundled `tempest` CLI only |
+| `bun run typecheck` | Sync Electrobun devkit and run TypeScript type-check |
 | `bun test` | Run tests |
+
+### Agent Control CLI (`tempest`)
+
+Inside any Tempest terminal (or any same-user local process with access to `~/.config/tempest/control.json`), `tempest` is automatically on `PATH` (via `~/.config/tempest/bin/tempest`, backed by Tempest's bundled Bun runtime) and inherits the current workspace and agent context from `TEMPEST_*` environment variables. It talks only to a local `0600` Unix socket inside `~/.config/tempest/run/` authenticated with a per-launch bearer token (independent of Tempest Remote). The same agent-control operations (`launch_agent`, `reply_to_agent`, `send_agent_message`, `wait_for_agent`, `read_agent_output`, `get_agent_messages`, `list_agents`, `agent_whoami`, `list_repos`, `list_workspaces`, `create_workspace`) are also exposed as MCP tools on Tempest's per-session MCP server for Claude, Codex, and Antigravity (toggleable in Settings → MCP Tools), so sandboxed agents can coordinate without shell permissions. Incoming replies automatically queue while the target agent is working, waiting for approval, or while you are actively typing in its terminal, and every message is also stored verbatim in a retrievable per-agent inbox (`tempest agent inbox` / `get_agent_messages`). Only coding-agent tabs (`claude`, `codex`, `pi`, `antigravity`) can be targeted — attempts to read, send to, or wait on plain shell or editor tabs are refused with `403`.
+
+```sh
+# Launch Codex in the current workspace, wait for it to finish, read output, follow up
+ID=$(tempest agent launch codex "Review the diff in src/auth.ts" --model gpt-5 --effort high --json | jq -r .agent.id)
+tempest agent wait "$ID" --timeout 300
+tempest agent read "$ID" --lines 80
+tempest agent send "$ID" "Also check error handling"
+
+# Create a sibling workspace and launch Claude in plan mode
+tempest workspace create auth-refactor --branch main --agent claude --plan-mode --prompt "Design OAuth refresh"
+
+# Two-way conversations: workers can reply to their launcher/sender with:
+tempest agent reply "Should we keep backward compatibility with v1 tokens?"
+
+# Print the agent-readable manual (commands, exit codes, and per-agent hook coverage)
+tempest --skill
+```
 
 ## Architecture
 

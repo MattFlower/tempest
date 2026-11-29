@@ -56,7 +56,9 @@ function TabContent({ tab, paneId, isFocused, isVisible, workspacePath }: { tab:
           terminalId={tab.terminalId}
           tabKind={tab.kind}
           cwd={tab.kind === PaneTabKind.Shell ? (tab.shellCwd || workspacePath || "/tmp") : (workspacePath || "/tmp")}
+          workspacePath={workspacePath}
           sessionId={tab.sessionId}
+          prestarted={tab.prestarted}
           resume={tab.resume}
           isFocused={isFocused}
           isVisible={isVisible}

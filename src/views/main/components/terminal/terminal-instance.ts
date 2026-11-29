@@ -638,6 +638,57 @@ export class TerminalInstance {
     return this.serializeAddon.serialize({ scrollback: rows });
   }
 
+  /**
+   * Read the last `count` logical lines from the active xterm buffer.
+   * Joins wrapped rows so long lines aren't broken at viewport width.
+   * When `raw` is true, returns ANSI-encoded lines via SerializeAddon.
+   */
+  readLastLines(count: number = 100, raw = false): { lines: string[]; text: string } {
+    const limit = Math.max(1, Math.min(Math.floor(count || 100), 10_000));
+    if (raw) {
+      const serialized = this.serializeAddon.serialize({ scrollback: limit });
+      const rawLines = serialized.replace(/\r\n/g, "\n").split("\n");
+      while (rawLines.length > 0 && rawLines[rawLines.length - 1]!.trim() === "") {
+        rawLines.pop();
+      }
+      const lines = rawLines.length <= limit ? rawLines : rawLines.slice(rawLines.length - limit);
+      return { lines, text: lines.join("\n") };
+    }
+
+    const buf = this.terminal.buffer.active;
+    const total = buf.length;
+    // Walk backwards from the bottom until we have collected `limit` complete
+    // logical lines, joining wrapped physical rows so the first emitted line is
+    // never cut off mid-wrap.
+    const reversed: string[] = [];
+    let end = total - 1;
+
+    // Skip trailing blank rows at the bottom of the viewport.
+    while (end >= 0) {
+      const line = buf.getLine(end);
+      if (line && line.translateToString(true).trim() !== "") break;
+      end--;
+    }
+
+    let i = end;
+    while (i >= 0 && reversed.length < limit) {
+      let start = i;
+      while (start > 0 && buf.getLine(start)?.isWrapped) {
+        start--;
+      }
+      let joined = "";
+      for (let j = start; j <= i; j++) {
+        const line = buf.getLine(j);
+        if (line) joined += line.translateToString(true);
+      }
+      reversed.push(joined);
+      i = start - 1;
+    }
+
+    const lines = reversed.reverse();
+    return { lines, text: lines.join("\n") };
+  }
+
   dispose() {
     if (this.resizeDebounceTimer !== null) {
       cancelAnimationFrame(this.resizeDebounceTimer);

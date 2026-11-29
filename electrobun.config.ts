@@ -28,6 +28,7 @@ export default {
       "src/bun/hooks/tempest-hook.ts": "bun/tempest-hook.ts",
       "src/bun/hooks/tempest-channel.ts": "bun/tempest-channel.ts",
       "src/bun/hooks/pi-tempest-extension.ts": "bun/pi-tempest-extension.ts",
+      "src/cli/dist/tempest-cli.js": "bun/tempest-cli.js",
       "node_modules/monaco-editor/min/vs": "views/main/monaco-editor/min/vs",
       "src/vendor/monaco-vim.bundle.js": "views/main/monaco-vim.bundle.js",
     },

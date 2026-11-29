@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import type { AppConfig } from "../shared/ipc-types";
+import { deriveMcpSessionToken } from "./mcp/mcp-http-server";
 import {
   buildCodexHooksToml,
   buildCodexMcpServerToml,
@@ -39,7 +41,10 @@ export class SessionManager {
   private keychain: KeychainClient | null;
   private codexHookTrustResolver: CodexHookTrustResolver;
   private antigravityInjectionRoot?: string;
+  private settingsDir?: string;
   private antigravityConversationExists: (id: string) => Promise<boolean>;
+  /** Per-terminal temp files/directories (mcp-*.json, agy injection dirs) removed on exit/close. */
+  private sessionArtifactsByTerminal = new Map<string, string[]>();
 
   constructor(
     config: AppConfig,
@@ -49,12 +54,15 @@ export class SessionManager {
       /** Parent of the per-workspace `--add-dir` directories. Defaults to the system temp dir. */
       injectionRoot?: string;
       conversationExists?: (id: string) => Promise<boolean>;
+      /** Override directory for generated Claude settings/MCP JSON files (defaults to TEMPEST_DIR). */
+      settingsDir?: string;
     } = {},
   ) {
     this.config = config;
     this.keychain = keychain;
     this.codexHookTrustResolver = codexHookTrustResolver;
     this.antigravityInjectionRoot = antigravity.injectionRoot;
+    this.settingsDir = antigravity.settingsDir;
     this.antigravityConversationExists =
       antigravity.conversationExists ?? antigravityConversationExists;
     this.cachedPATH = this.captureLoginShellPATH();
@@ -62,6 +70,27 @@ export class SessionManager {
 
   updateConfig(config: AppConfig) {
     this.config = config;
+  }
+
+  private recordSessionArtifact(terminalId: string | undefined, artifactPath: string): void {
+    if (!terminalId) return;
+    const list = this.sessionArtifactsByTerminal.get(terminalId) ?? [];
+    list.push(artifactPath);
+    this.sessionArtifactsByTerminal.set(terminalId, list);
+  }
+
+  /** Remove any per-session MCP config files or Antigravity injection dirs created for `terminalId`. */
+  async cleanupSessionArtifacts(terminalId: string): Promise<void> {
+    const paths = this.sessionArtifactsByTerminal.get(terminalId);
+    if (!paths || paths.length === 0) return;
+    this.sessionArtifactsByTerminal.delete(terminalId);
+    for (const artifactPath of paths) {
+      try {
+        await rm(artifactPath, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup
+      }
+    }
   }
 
   async buildClaudeCommand(params: {
@@ -73,9 +102,13 @@ export class SessionManager {
     withMcp?: boolean;
     mcpPort?: number;
     mcpToken?: string;
+    terminalId?: string;
     workspaceName?: string;
     planMode?: boolean;
-  }): Promise<{ command: string[]; settingsPath?: string }> {
+    prompt?: string;
+    model?: string;
+    effort?: string;
+  }): Promise<{ command: string[]; settingsPath?: string; hooksActive?: boolean }> {
     const claudePath = this.resolveBinary(
       "claude",
       this.config.claudePath,
@@ -107,17 +140,24 @@ export class SessionManager {
         channelPath,
         params.workspaceName,
         params.workspacePath,
+        this.settingsDir,
       );
       parts.push("--settings", settingsPath);
     }
 
     if (params.withMcp && params.mcpPort && params.mcpToken) {
       const workspaceKey = mcpWorkspaceKey(params.workspacePath);
+      const effectiveToken = params.terminalId
+        ? deriveMcpSessionToken(params.mcpToken, workspaceKey, params.terminalId)
+        : params.mcpToken;
       const mcpConfigPath = await HookSettingsBuilder.writeMcpConfigFile(
         params.mcpPort,
-        params.mcpToken,
+        effectiveToken,
         workspaceKey,
+        this.settingsDir,
+        params.terminalId,
       );
+      this.recordSessionArtifact(params.terminalId, mcpConfigPath);
       parts.push("--mcp-config", mcpConfigPath);
     }
 
@@ -127,13 +167,23 @@ export class SessionManager {
 
     parts.push(...this.config.claudeArgs);
 
+    if (params.model) {
+      parts.push("--model", params.model);
+    }
+    if (params.effort) {
+      parts.push("--effort", params.effort);
+    }
+    if (params.prompt !== undefined && params.prompt.length > 0) {
+      parts.push("--", params.prompt);
+    }
+
     // Wrap in login shell so .zshrc/.zprofile are sourced.
     // exec replaces the shell process with claude (no extra process).
     // Shell-quote all parts so user/config paths and args are not reinterpreted by zsh.
     const quoted = parts.map(shellQuote).join(" ");
     const command = ["/bin/zsh", "-lic", `exec ${quoted}`];
 
-    return { command, settingsPath };
+    return { command, settingsPath, hooksActive: !!params.withHooks };
   }
 
   async buildClaudeBatchCommand(params: {
@@ -156,6 +206,9 @@ export class SessionManager {
     workspacePath: string;
     sessionPath?: string;
     resume?: boolean;
+    prompt?: string;
+    model?: string;
+    effort?: string;
   }): Promise<{ command: string[] }> {
     const piPath = this.resolveBinary("pi", this.config.piPath);
     const parts = [piPath, "-e", HookSettingsBuilder.piExtensionPath];
@@ -173,6 +226,16 @@ export class SessionManager {
     }
 
     parts.push(...(this.config.piArgs ?? []));
+
+    if (params.model) {
+      parts.push("--model", params.model);
+    }
+    if (params.effort) {
+      parts.push("--thinking", params.effort);
+    }
+    if (params.prompt !== undefined && params.prompt.length > 0) {
+      parts.push("--", params.prompt);
+    }
 
     // Shell-quote everything: parts may include arbitrary user paths
     // (workspaces with spaces, session files, configured piArgs) that
@@ -221,7 +284,11 @@ export class SessionManager {
     withMcp?: boolean;
     mcpPort?: number;
     mcpToken?: string;
-  }): Promise<{ command: string[] }> {
+    terminalId?: string;
+    prompt?: string;
+    model?: string;
+    effort?: string;
+  }): Promise<{ command: string[]; hooksActive?: boolean; hooksDisabledReason?: string }> {
     const codexPath = this.resolveBinary("codex", this.config.codexPath);
     const parts: string[] = [codexPath];
 
@@ -239,32 +306,54 @@ export class SessionManager {
         ? await this.buildTrustedCodexHooksToml(codexPath, params.workspacePath)
         : undefined;
 
-    if (params.withHooks && hooksToml) {
-      if (codexArgsOverrideHooks(this.config.codexArgs ?? [])) {
+    let hooksActive = false;
+    let hooksDisabledReason: string | undefined;
+    if (params.withHooks) {
+      if (!hooksToml) {
+        hooksDisabledReason =
+          "Codex did not report hook trust hashes (older Codex CLI or hook probe failed)";
+      } else if (codexArgsOverrideHooks(this.config.codexArgs ?? [])) {
         // The user's `-c hooks…` would change the hashes we just trusted, so
         // Codex would skip our hooks anyway.
         console.warn(
           "[session] codexArgs overrides Codex hooks; launching without Tempest hooks (no activity dots)",
         );
+        hooksDisabledReason = "codexArgs overrides Codex hooks";
       } else {
         parts.push("-c", `hooks=${hooksToml}`);
+        hooksActive = true;
       }
     }
 
     const assignments: string[] = [];
     if (wantsMcp && hooksToml && params.mcpPort && params.mcpToken) {
+      const workspaceKey = mcpWorkspaceKey(params.workspacePath);
+      const effectiveToken = params.terminalId
+        ? deriveMcpSessionToken(params.mcpToken, workspaceKey, params.terminalId)
+        : params.mcpToken;
       const serverToml = buildCodexMcpServerToml(
         params.mcpPort,
-        mcpWorkspaceKey(params.workspacePath),
+        workspaceKey,
+        params.terminalId,
       );
       parts.push("-c", `mcp_servers.${CODEX_MCP_SERVER_NAME}=${serverToml}`);
       // The token travels in the environment rather than in a -c value so it
       // doesn't sit in codex's argv for the life of the session.
-      assignments.push(`${CODEX_MCP_TOKEN_ENV}=${shellQuote(params.mcpToken)}`);
+      assignments.push(`${CODEX_MCP_TOKEN_ENV}=${shellQuote(effectiveToken)}`);
     }
 
     // User args go last so their own -c overrides win over Tempest's.
     parts.push(...(this.config.codexArgs ?? []));
+
+    if (params.model) {
+      parts.push("--model", params.model);
+    }
+    if (params.effort) {
+      parts.push("-c", `model_reasoning_effort=${JSON.stringify(params.effort)}`);
+    }
+    if (params.prompt !== undefined && params.prompt.length > 0) {
+      parts.push("--", params.prompt);
+    }
 
     const quoted = parts.map(shellQuote).join(" ");
     assignments.push(
@@ -272,7 +361,7 @@ export class SessionManager {
     );
     const prefix = assignments.length > 0 ? `${assignments.join(" ")} ` : "";
     const command = ["/bin/zsh", "-lic", `${prefix}exec ${quoted}`];
-    return { command };
+    return { command, hooksActive, hooksDisabledReason };
   }
 
   /**
@@ -334,7 +423,11 @@ export class SessionManager {
     withMcp?: boolean;
     mcpPort?: number;
     mcpToken?: string;
-  }): Promise<{ command: string[] }> {
+    terminalId?: string;
+    prompt?: string;
+    model?: string;
+    effort?: string;
+  }): Promise<{ command: string[]; hooksActive?: boolean; hooksDisabledReason?: string }> {
     const agyPath = this.resolveBinary("agy", this.config.antigravityPath);
     const parts: string[] = [agyPath];
 
@@ -351,16 +444,30 @@ export class SessionManager {
     }
 
     const wantsMcp = !!(params.withMcp && params.mcpPort && params.mcpToken);
+    let hooksActive = false;
+    let hooksDisabledReason: string | undefined;
     if (params.withHooks || wantsMcp) {
       const workspaceKey = mcpWorkspaceKey(params.workspacePath);
-      const injectionDir = antigravityInjectionDir(workspaceKey, this.antigravityInjectionRoot);
+      const injectionDir = antigravityInjectionDir(
+        workspaceKey,
+        this.antigravityInjectionRoot,
+        params.terminalId,
+      );
       if (!injectionSortsAfterWorkspace(injectionDir, params.workspacePath)) {
         // agy would adopt the injected directory as its working directory.
         console.warn(
           `[session] Antigravity hook directory ${injectionDir} sorts before workspace ${params.workspacePath}; launching without hooks or MCP tools`,
         );
+        if (params.withHooks) {
+          hooksDisabledReason =
+            "Antigravity hook directory sorts before workspace path; hooks were not injected";
+        }
       } else {
         try {
+          const effectiveToken =
+            params.mcpToken && params.terminalId
+              ? deriveMcpSessionToken(params.mcpToken, workspaceKey, params.terminalId)
+              : params.mcpToken;
           await writeAntigravityInjection({
             injectionDir,
             hooksJson: params.withHooks
@@ -370,18 +477,38 @@ export class SessionManager {
                 )
               : undefined,
             mcpConfigJson:
-              wantsMcp && params.mcpPort && params.mcpToken
-                ? buildAntigravityMcpConfigJson(params.mcpPort, params.mcpToken, workspaceKey)
+              wantsMcp && params.mcpPort && effectiveToken
+                ? buildAntigravityMcpConfigJson(
+                    params.mcpPort,
+                    effectiveToken,
+                    workspaceKey,
+                    params.terminalId,
+                  )
                 : undefined,
           });
+          this.recordSessionArtifact(params.terminalId, injectionDir);
           parts.push("--add-dir", injectionDir);
+          if (params.withHooks) hooksActive = true;
         } catch (err) {
           console.warn("[session] Failed to write Antigravity hook directory; launching without hooks:", err);
+          if (params.withHooks) {
+            hooksDisabledReason = "Failed to write Antigravity hook directory";
+          }
         }
       }
     }
 
     parts.push(...(this.config.antigravityArgs ?? []));
+
+    if (params.model) {
+      parts.push("--model", params.model);
+    }
+    if (params.effort) {
+      parts.push("--effort", params.effort);
+    }
+    if (params.prompt !== undefined && params.prompt.length > 0) {
+      parts.push("--prompt-interactive", params.prompt);
+    }
 
     const quoted = parts.map(shellQuote).join(" ");
     const assignments = await this.buildAgentEnvAssignments(
@@ -389,7 +516,7 @@ export class SessionManager {
       this.config.antigravityEnvVarNames ?? [],
     );
     const prefix = assignments.length > 0 ? `${assignments.join(" ")} ` : "";
-    return { command: ["/bin/zsh", "-lic", `${prefix}exec ${quoted}`] };
+    return { command: ["/bin/zsh", "-lic", `${prefix}exec ${quoted}`], hooksActive, hooksDisabledReason };
   }
 
   async buildAntigravityBatchCommand(params: {

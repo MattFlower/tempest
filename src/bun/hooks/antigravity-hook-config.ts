@@ -1,4 +1,4 @@
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,7 +35,8 @@ export const ANTIGRAVITY_HOOK_EVENTS: ReadonlyArray<readonly [string, string]> =
 /** Marker tempest-hook.ts uses to print agy's required `{}` reply. */
 export const ANTIGRAVITY_HOOK_AGENT = "antigravity";
 
-export const ANTIGRAVITY_MCP_SERVER_NAME = "tempest-webpage";
+export const ANTIGRAVITY_MCP_SERVER_NAME = "tempest";
+const SAFE_AGENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 const HOOK_TIMEOUT_SEC = 10;
 
@@ -64,12 +65,15 @@ export function buildAntigravityMcpConfigJson(
   mcpPort: number,
   mcpToken: string,
   workspaceKey: string,
+  agentId?: string,
 ): string {
+  const baseUrl = `http://127.0.0.1:${mcpPort}/mcp/${encodeURIComponent(workspaceKey)}`;
+  const url = agentId ? `${baseUrl}/${encodeURIComponent(agentId)}` : baseUrl;
   return JSON.stringify(
     {
       mcpServers: {
         [ANTIGRAVITY_MCP_SERVER_NAME]: {
-          url: `http://127.0.0.1:${mcpPort}/mcp/${encodeURIComponent(workspaceKey)}`,
+          url,
           headers: { Authorization: `Bearer ${mcpToken}` },
         },
       },
@@ -79,9 +83,58 @@ export function buildAntigravityMcpConfigJson(
   );
 }
 
-/** Directory passed to `agy --add-dir` for one workspace. */
-export function antigravityInjectionDir(workspaceKey: string, root: string = tmpdir()): string {
+/** Directory passed to `agy --add-dir` for one workspace (or one agent tab when agentId is given). */
+export function antigravityInjectionDir(
+  workspaceKey: string,
+  root: string = tmpdir(),
+  agentId?: string,
+): string {
+  if (agentId !== undefined) {
+    if (!SAFE_AGENT_ID_RE.test(agentId)) {
+      throw new Error(`Invalid Antigravity agentId for injection directory: ${agentId}`);
+    }
+    return join(root, "tempest-agy", workspaceKey, agentId);
+  }
   return join(root, "tempest-agy", workspaceKey);
+}
+
+/**
+ * Remove stale per-tab Antigravity injection directories older than 7 days so
+ * `$TMPDIR/tempest-agy/` does not accumulate bearer tokens indefinitely.
+ */
+export async function cleanupStaleAntigravityInjectionDirs(
+  root: string = tmpdir(),
+  maxAgeMs = 7 * 24 * 60 * 60 * 1000,
+): Promise<void> {
+  const baseDir = join(root, "tempest-agy");
+  let wsEntries: string[];
+  try {
+    wsEntries = await readdir(baseDir);
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const wsKey of wsEntries) {
+    const wsDir = join(baseDir, wsKey);
+    let subEntries: string[];
+    try {
+      subEntries = await readdir(wsDir);
+    } catch {
+      continue;
+    }
+    for (const sub of subEntries) {
+      if (sub === ".agents") continue;
+      const tabDir = join(wsDir, sub);
+      try {
+        const s = await stat(tabDir);
+        if (s.isDirectory() && now - s.mtimeMs > maxAgeMs) {
+          await rm(tabDir, { recursive: true, force: true });
+        }
+      } catch {
+        // Ignore race
+      }
+    }
+  }
 }
 
 function pathVariants(path: string): string[] {

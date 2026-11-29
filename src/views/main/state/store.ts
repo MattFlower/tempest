@@ -7,7 +7,7 @@
 
 import { create } from "zustand";
 import type { SourceRepo, TempestWorkspace, WorkspaceSidebarInfo, AppConfig } from "../models/workspace";
-import { type ActivityState, ViewMode, type DirEntry, type SidebarView, type VCSStatusResult } from "../../../shared/ipc-types";
+import { type ActivityState, type AgentInboxState, ViewMode, type DirEntry, type SidebarView, type VCSStatusResult } from "../../../shared/ipc-types";
 import type { PaneNode } from "../models/pane-node";
 import type { RunTab } from "../models/run-tab";
 
@@ -45,6 +45,12 @@ export interface TempestStore {
 
   // --- Activity state (from hook events) ---
   workspaceActivity: Record<string, ActivityState>; // keyed by workspace path
+
+  // --- Deferred incoming agent messages (per terminalId) ---
+  agentInboxByTerminalId: Record<string, AgentInboxState>;
+  agentInboxVersions: Record<string, number>;
+  setAgentInboxState: (state: AgentInboxState) => void;
+  clearAgentInboxState: (terminalId: string) => void;
 
   // --- Drag state ---
   isTabDragActive: boolean;
@@ -204,6 +210,42 @@ export const useStore = create<TempestStore>((set) => ({
     })),
 
   workspaceActivity: {},
+
+  agentInboxByTerminalId: {},
+  agentInboxVersions: {},
+  setAgentInboxState: (inboxState) =>
+    set((s) => {
+      const prevVersion = s.agentInboxVersions[inboxState.terminalId] ?? 0;
+      // Ignore stale hydration snapshots that arrive after a newer push.
+      if (inboxState.version < prevVersion) return {};
+      const nextVersions =
+        inboxState.version === prevVersion
+          ? s.agentInboxVersions
+          : { ...s.agentInboxVersions, [inboxState.terminalId]: inboxState.version };
+      if (inboxState.pendingCount <= 0) {
+        if (!(inboxState.terminalId in s.agentInboxByTerminalId)) {
+          return nextVersions === s.agentInboxVersions ? {} : { agentInboxVersions: nextVersions };
+        }
+        const { [inboxState.terminalId]: _removed, ...rest } = s.agentInboxByTerminalId;
+        return { agentInboxByTerminalId: rest, agentInboxVersions: nextVersions };
+      }
+      return {
+        agentInboxByTerminalId: {
+          ...s.agentInboxByTerminalId,
+          [inboxState.terminalId]: inboxState,
+        },
+        agentInboxVersions: nextVersions,
+      };
+    }),
+  clearAgentInboxState: (terminalId) =>
+    set((s) => {
+      const hasInbox = terminalId in s.agentInboxByTerminalId;
+      const hasVer = terminalId in s.agentInboxVersions;
+      if (!hasInbox && !hasVer) return {};
+      const { [terminalId]: _removed, ...restInbox } = s.agentInboxByTerminalId;
+      const { [terminalId]: _removedVer, ...restVer } = s.agentInboxVersions;
+      return { agentInboxByTerminalId: restInbox, agentInboxVersions: restVer };
+    }),
 
   isTabDragActive: false,
   setTabDragActive: (active) => set({ isTabDragActive: active }),

@@ -31,4 +31,26 @@ describe("SessionActivityTracker with Codex hook events", () => {
     send("session_end");
     expect(state()).toBeUndefined();
   });
+
+  it("emits monotonic event snapshots to listeners and supports unsubscribe", () => {
+    const tracker = new SessionActivityTracker();
+    const seen: Array<{ eventType: string; seq: number; state: ActivityState | undefined }> = [];
+    const unsub = tracker.onEvent((event, snap) => {
+      seen.push({ eventType: event.eventType, seq: snap.seq, state: snap.state });
+    });
+
+    tracker.handleEvent({ eventType: "session_start", pid: process.pid, cwd: "/w" });
+    tracker.handleEvent({ eventType: "user_prompt", pid: process.pid, cwd: "/w" });
+    tracker.handleEvent({ eventType: "stop", pid: process.pid, cwd: "/w" });
+    unsub();
+    tracker.handleEvent({ eventType: "session_end", pid: process.pid, cwd: "/w" });
+
+    expect(seen).toEqual([
+      { eventType: "session_start", seq: 1, state: ActivityState.Idle },
+      { eventType: "user_prompt", seq: 2, state: ActivityState.Working },
+      { eventType: "stop", seq: 3, state: ActivityState.Idle },
+    ]);
+    expect(tracker.getCurrentSeq()).toBe(4);
+    expect(tracker.getSnapshot(process.pid)).toBeUndefined();
+  });
 });

@@ -41,7 +41,7 @@ describe("buildAntigravityHooksJson", () => {
 describe("buildAntigravityMcpConfigJson", () => {
   it("points at the workspace's MCP endpoint with the bearer token", () => {
     const config = JSON.parse(buildAntigravityMcpConfigJson(4321, "tok", "abc/def"));
-    expect(config.mcpServers["tempest-webpage"]).toEqual({
+    expect(config.mcpServers["tempest"]).toEqual({
       url: "http://127.0.0.1:4321/mcp/abc%2Fdef",
       headers: { Authorization: "Bearer tok" },
     });

@@ -1,8 +1,16 @@
 import { useEffect, useRef, useState, useCallback } from "react";
-import { PaneTabKind } from "../../../../shared/ipc-types";
+import { isMcpEnabled, PaneTabKind } from "../../../../shared/ipc-types";
 import { TerminalInstance } from "./terminal-instance";
 import { TerminalSearchBar } from "./TerminalSearchBar";
-import { api } from "../../state/rpc-client";
+import { AgentInboxBanner } from "./AgentInboxBanner";
+import {
+  api,
+  cancelTerminalOutputHold,
+  clearTerminalOutputState,
+  holdTerminalOutput,
+  isTerminalOutputHeld,
+  releaseTerminalOutput,
+} from "../../state/rpc-client";
 import {
   initTerminalDispatch,
   registerTerminal,
@@ -21,9 +29,13 @@ interface TerminalPaneProps {
   terminalId: string;
   tabKind: PaneTabKind;
   cwd: string;
+  /** Owning workspace path (for shell tabs whose cwd may be a subdirectory). */
+  workspacePath?: string;
   sessionId?: string;
   /** Pre-built command to run. If provided, skips the Claude/Shell command building. */
   initialCommand?: string[];
+  /** PTY was already spawned by the backend (CLI/control API); attach & replay instead of spawning. */
+  prestarted?: boolean;
   resume?: boolean;
   isFocused: boolean;
   isVisible: boolean;
@@ -37,8 +49,10 @@ export function TerminalPane({
   terminalId,
   tabKind,
   cwd,
+  workspacePath,
   sessionId,
   initialCommand,
+  prestarted,
   resume,
   isFocused,
   isVisible,
@@ -57,8 +71,10 @@ export function TerminalPane({
   // Capture initial values in refs
   const tabKindRef = useRef(tabKind);
   const cwdRef = useRef(cwd);
+  const workspacePathRef = useRef(workspacePath);
   const sessionIdRef = useRef(sessionId);
   const initialCommandRef = useRef(initialCommand);
+  const prestartedRef = useRef(prestarted);
   const resumeRef = useRef(resume);
   const scrollbackContentRef = useRef(scrollbackContent);
 
@@ -107,6 +123,59 @@ export function TerminalPane({
     const rows = dims?.rows ?? 24;
 
     // Build the right command based on tab kind via RPC
+    let unmounted = false;
+    const isReattaching = prestartedRef.current || isTerminalOutputHeld(terminalId);
+    let attachPending = isReattaching;
+    let deferredExitCode: number | null = null;
+
+    const emitExitOnce = (exitCode: number) => {
+      if (exitedRef.current) return;
+      exitedRef.current = true;
+      instance.terminal.writeln(
+        `\r\n\x1b[33m[Process exited with code ${exitCode}. Press any key to close.]\x1b[0m`,
+      );
+      onExitRef.current?.(exitCode);
+    };
+
+    const attachToPrestartedTerminal = async () => {
+      attachPending = true;
+      holdTerminalOutput(terminalId);
+      try {
+        const res = await api.attachTerminal({ id: terminalId, cols, rows });
+        if (unmounted) return;
+        if (res.success) {
+          if (res.replayBase64) {
+            const bytes = Uint8Array.from(atob(res.replayBase64), (c) => c.charCodeAt(0));
+            instance.writeBytes(bytes);
+          }
+          releaseTerminalOutput(terminalId, res.seq ?? 0);
+          attachPending = false;
+          if (res.exited) {
+            emitExitOnce(res.exitCode ?? deferredExitCode ?? -1);
+          } else if (deferredExitCode !== null) {
+            emitExitOnce(deferredExitCode);
+          }
+        } else {
+          attachPending = false;
+          cancelTerminalOutputHold(terminalId);
+          instance.terminal.writeln(
+            `\x1b[31mFailed to attach to terminal: ${res.error ?? "not running"}\x1b[0m`,
+          );
+          if (deferredExitCode !== null) {
+            emitExitOnce(deferredExitCode);
+          }
+        }
+      } catch (err) {
+        if (unmounted) return;
+        attachPending = false;
+        cancelTerminalOutputHold(terminalId);
+        console.error(`Failed to attach terminal ${terminalId}:`, err);
+        if (deferredExitCode !== null) {
+          emitExitOnce(deferredExitCode);
+        }
+      }
+    };
+
     const createTerminalWithCommand = async () => {
       let command: string[];
       // Consume pending HTTP data (prompt + planMode) early so we can
@@ -134,17 +203,14 @@ export function TerminalPane({
           // so an older config file (pre-markdown/mermaid toggles) keeps
           // working unchanged. --mcp-config is only passed to claude when at
           // least one tool is enabled; otherwise there's nothing to serve.
-          const mcpTools = useStore.getState().config?.mcpTools;
-          const mcpEnabled =
-            mcpTools?.showWebpage !== false
-            || mcpTools?.showMermaidDiagram !== false
-            || mcpTools?.showMarkdown !== false;
+          const mcpEnabled = isMcpEnabled(useStore.getState().config?.mcpTools);
           const result = await api.buildClaudeCommand({
             workspacePath,
             resume: resumeRef.current || !!sessionIdRef.current,
             sessionId: sessionIdRef.current,
             withHooks: true,
             withMcp: mcpEnabled,
+            terminalId,
             workspaceName,
             planMode: pendingPlanMode ?? undefined,
           });
@@ -169,17 +235,14 @@ export function TerminalPane({
         try {
           // Same toggle logic as Claude: only inject the MCP server when at
           // least one of its tools is enabled.
-          const mcpTools = useStore.getState().config?.mcpTools;
-          const mcpEnabled =
-            mcpTools?.showWebpage !== false
-            || mcpTools?.showMermaidDiagram !== false
-            || mcpTools?.showMarkdown !== false;
+          const mcpEnabled = isMcpEnabled(useStore.getState().config?.mcpTools);
           const result = await api.buildCodexCommand({
             workspacePath: cwdRef.current,
             sessionId: sessionIdRef.current,
             resume: resumeRef.current,
             withHooks: true,
             withMcp: mcpEnabled,
+            terminalId,
           });
           command = result.command;
         } catch (e) {
@@ -188,17 +251,14 @@ export function TerminalPane({
         }
       } else if (tabKindRef.current === PaneTabKind.Antigravity) {
         try {
-          const mcpTools = useStore.getState().config?.mcpTools;
-          const mcpEnabled =
-            mcpTools?.showWebpage !== false
-            || mcpTools?.showMermaidDiagram !== false
-            || mcpTools?.showMarkdown !== false;
+          const mcpEnabled = isMcpEnabled(useStore.getState().config?.mcpTools);
           const result = await api.buildAntigravityCommand({
             workspacePath: cwdRef.current,
             sessionId: sessionIdRef.current,
             resume: resumeRef.current,
             withHooks: true,
             withMcp: mcpEnabled,
+            terminalId,
           });
           command = result.command;
         } catch (e) {
@@ -220,17 +280,21 @@ export function TerminalPane({
         id: terminalId,
         command,
         cwd: cwdRef.current,
+        workspacePath: workspacePathRef.current ?? cwdRef.current,
+        kind: tabKindRef.current,
         cols,
         rows,
       });
+      if (unmounted) return;
 
       if (!createResult.success) {
         if (createResult.error?.includes("already exists")) {
           // Terminal was moved between panes — PTY is still alive.
-          // Resize to match the new pane dimensions.
-          api.resizeTerminal({ id: terminalId, cols, rows });
+          // Attach to resize, replay buffered output, and flush any held frames.
+          await attachToPrestartedTerminal();
           return;
         }
+        cancelTerminalOutputHold(terminalId);
         console.error(
           `Failed to create terminal ${terminalId}:`,
           createResult.error,
@@ -259,8 +323,6 @@ export function TerminalPane({
       }
     };
 
-    createTerminalWithCommand();
-
     instance.terminal.onTitleChange((title) => {
       updateTabLabelByTerminalId(terminalId, title);
     });
@@ -276,30 +338,77 @@ export function TerminalPane({
         instance.writeBytes(bytes);
       },
       (exitCode) => {
-        exitedRef.current = true;
-        instance.terminal.writeln(
-          `\r\n\x1b[33m[Process exited with code ${exitCode}. Press any key to close.]\x1b[0m`,
-        );
-        onExitRef.current?.(exitCode);
+        if (attachPending) {
+          // Wait until attach replay finishes so the exit banner renders after
+          // replayed output and never fires twice.
+          deferredExitCode = exitCode;
+          return;
+        }
+        emitExitOnce(exitCode);
       },
     );
 
-    return () => {
-      unregisterTerminal(terminalId);
-      unregisterTerminalInstance(terminalId);
-      instance.dispose();
+    if (isReattaching) {
+      attachToPrestartedTerminal();
+    } else {
+      createTerminalWithCommand();
+    }
 
+    return () => {
+      unmounted = true;
       // Only kill the PTY if the tab was actually closed, not moved to another
       // pane. The move action sets an explicit flag before committing the tree
       // change; checking a flag (rather than scanning the Zustand tree) avoids
       // a TOCTOU race when unmount runs in the same event batch as the store
       // update and would otherwise see the stale pre-move tree.
-      if (consumeTerminalMoving(terminalId)) return;
+      const isMoving = consumeTerminalMoving(terminalId);
 
+      unregisterTerminal(terminalId);
+      if (isMoving) {
+        // Hold incoming frames while the tab unmounts and remounts in its new
+        // pane so nothing is dropped or advances the watermark prematurely.
+        holdTerminalOutput(terminalId);
+      } else {
+        clearTerminalOutputState(terminalId);
+      }
+      unregisterTerminalInstance(terminalId);
+      instance.dispose();
+
+      if (isMoving) return;
+
+      useStore.getState().clearAgentInboxState(terminalId);
       api.killTerminal({ id: terminalId });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [terminalId]);
+
+  const isAgentTab =
+    tabKind === PaneTabKind.Claude ||
+    tabKind === PaneTabKind.Codex ||
+    tabKind === PaneTabKind.Pi ||
+    tabKind === PaneTabKind.Antigravity;
+
+  const pendingInbox = useStore((s) =>
+    isAgentTab ? s.agentInboxByTerminalId[terminalId] : undefined,
+  );
+
+  // Hydrate any pending deferred replies that arrived before this pane mounted.
+  useEffect(() => {
+    if (!isAgentTab) return;
+    let cancelled = false;
+    api.getAgentPendingMessages({ terminalId })
+      .then((state) => {
+        if (!cancelled && state) {
+          useStore.getState().setAgentInboxState(state);
+        }
+      })
+      .catch(() => {
+        // Non-critical — live pushes via agentInboxChanged will update the store.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAgentTab, terminalId]);
 
   const [searchVisible, setSearchVisible] = useState(false);
 
@@ -370,6 +479,10 @@ export function TerminalPane({
     api.writeToTerminal(terminalId, quoted);
   }, [terminalId]);
 
+  const handleFocusTerminal = useCallback(() => {
+    instanceRef.current?.focus();
+  }, []);
+
   return (
     <div
       className="relative h-full w-full"
@@ -380,6 +493,13 @@ export function TerminalPane({
         <TerminalSearchBar
           instance={instanceRef.current}
           onClose={handleSearchClose}
+        />
+      )}
+      {pendingInbox && pendingInbox.pendingCount > 0 && (
+        <AgentInboxBanner
+          inboxState={pendingInbox}
+          offsetForSearchBar={searchVisible}
+          onFocusTerminal={handleFocusTerminal}
         />
       )}
       <div

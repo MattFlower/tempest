@@ -34,6 +34,9 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 # generated CSS
 src/views/main/styles/tailwind.css
 
+# generated CLI bundle (copied into app bundle by electrobun)
+src/cli/dist
+
 # caches
 .eslintcache
 .cache

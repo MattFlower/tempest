@@ -493,12 +493,15 @@ export interface PaneTabState {
 export interface UsageTokens {
   inputTokens: number;
   outputTokens: number;
+  cacheCreationTokens: number;
   cacheReadTokens: number;
+  totalTokens: number;
   totalCost: number;
 }
 
 export interface UsageResponse {
   dailyTotals: UsageTokens | null;
+  agentBreakdowns: Record<string, UsageTokens>;
   projectBreakdowns: Record<string, UsageTokens>;
   isStale: boolean;
 }

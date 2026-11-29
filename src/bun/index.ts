@@ -256,6 +256,11 @@ const controlService = new ControlService({
       win.webview.rpc.send.openTerminalTab(payload);
     } catch { /* webview not ready yet */ }
   },
+  onAgentInboxChanged: (state) => {
+    try {
+      win.webview.rpc.send.agentInboxChanged(state);
+    } catch { /* webview not ready yet */ }
+  },
   readWebviewTerminalOutput: async (params) => {
     try {
       return await (win.webview.rpc as any).request.readTerminalOutput(params);
@@ -1852,6 +1857,14 @@ const rpc: any = (BrowserView.defineRPC as any)({
       listFormattersForLanguage: (params: any) => formatterService.listFormattersForLanguage(params),
       resolveSaveConfig: (params: any) => formatterService.resolveSaveConfig(params),
       getEditorconfig: (params: any) => formatterService.getEditorconfig(params),
+
+      // --- Agent inbox (deferred / queued incoming agent replies) ---
+      getAgentPendingMessages: (params: any) =>
+        controlService.getPendingInboxState(params.terminalId),
+      deliverAgentPendingMessages: (params: any) =>
+        controlService.deliverPendingMessagesNow(params.terminalId, params.messageId),
+      dismissAgentPendingMessages: (params: any) =>
+        controlService.dismissPendingMessages(params.terminalId, params.messageId),
     },
     messages: {
       // --- Terminal I/O (Stream A) ---

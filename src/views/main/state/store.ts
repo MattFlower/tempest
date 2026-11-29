@@ -7,7 +7,7 @@
 
 import { create } from "zustand";
 import type { SourceRepo, TempestWorkspace, WorkspaceSidebarInfo, AppConfig } from "../models/workspace";
-import { type ActivityState, ViewMode, type DirEntry, type SidebarView, type VCSStatusResult } from "../../../shared/ipc-types";
+import { type ActivityState, type AgentInboxState, ViewMode, type DirEntry, type SidebarView, type VCSStatusResult } from "../../../shared/ipc-types";
 import type { PaneNode } from "../models/pane-node";
 import type { RunTab } from "../models/run-tab";
 
@@ -45,6 +45,11 @@ export interface TempestStore {
 
   // --- Activity state (from hook events) ---
   workspaceActivity: Record<string, ActivityState>; // keyed by workspace path
+
+  // --- Deferred incoming agent messages (per terminalId) ---
+  agentInboxByTerminalId: Record<string, AgentInboxState>;
+  setAgentInboxState: (state: AgentInboxState) => void;
+  clearAgentInboxState: (terminalId: string) => void;
 
   // --- Drag state ---
   isTabDragActive: boolean;
@@ -204,6 +209,28 @@ export const useStore = create<TempestStore>((set) => ({
     })),
 
   workspaceActivity: {},
+
+  agentInboxByTerminalId: {},
+  setAgentInboxState: (inboxState) =>
+    set((s) => {
+      if (inboxState.pendingCount <= 0) {
+        if (!(inboxState.terminalId in s.agentInboxByTerminalId)) return {};
+        const { [inboxState.terminalId]: _removed, ...rest } = s.agentInboxByTerminalId;
+        return { agentInboxByTerminalId: rest };
+      }
+      return {
+        agentInboxByTerminalId: {
+          ...s.agentInboxByTerminalId,
+          [inboxState.terminalId]: inboxState,
+        },
+      };
+    }),
+  clearAgentInboxState: (terminalId) =>
+    set((s) => {
+      if (!(terminalId in s.agentInboxByTerminalId)) return {};
+      const { [terminalId]: _removed, ...rest } = s.agentInboxByTerminalId;
+      return { agentInboxByTerminalId: rest };
+    }),
 
   isTabDragActive: false,
   setTabDragActive: (active) => set({ isTabDragActive: active }),

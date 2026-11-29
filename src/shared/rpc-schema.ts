@@ -5,6 +5,7 @@
 
 import type {
   ActivityState,
+  AgentInboxState,
   AppConfig,
   BinaryStatus,
   Bookmark,
@@ -1180,6 +1181,20 @@ export interface BunRequests {
     params: { filePath: string; workspacePath?: string };
     response: EditorconfigSettings;
   };
+
+  // Agent inbox (deferred / queued incoming agent messages)
+  getAgentPendingMessages: {
+    params: { terminalId: string };
+    response: AgentInboxState;
+  };
+  deliverAgentPendingMessages: {
+    params: { terminalId: string; messageId?: string };
+    response: { deliveredCount: number };
+  };
+  dismissAgentPendingMessages: {
+    params: { terminalId: string; messageId?: string };
+    response: { dismissedCount: number };
+  };
 }
 
 // --- Bun-side messages (Webview fires these, no response) ---
@@ -1257,6 +1272,7 @@ export interface WebviewMessages {
   lspDiagnostics: { uri: string; diagnostics: LspDiagnostic[] };
   lspServerStateChanged: { state: LspServerState };
   lspMemoryUpdate: { samples: LspMemorySample[] };
+  agentInboxChanged: AgentInboxState;
 }
 
 // --- Webview-side requests (Bun calls these and awaits a response) ---

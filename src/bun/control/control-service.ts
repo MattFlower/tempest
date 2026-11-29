@@ -1,4 +1,14 @@
-import { ActivityState, isMcpEnabled, type AppConfig, type PaneNodeState, type PaneTabKind, type SourceRepo, type TempestWorkspace } from "../../shared/ipc-types";
+import {
+  ActivityState,
+  isMcpEnabled,
+  type AgentInboxState,
+  type AgentPendingMessageView,
+  type AppConfig,
+  type PaneNodeState,
+  type PaneTabKind,
+  type SourceRepo,
+  type TempestWorkspace,
+} from "../../shared/ipc-types";
 import type { SessionActivitySnapshot, SessionActivityTracker } from "../hooks/session-activity-tracker";
 import type { PtyManager } from "../pty-manager";
 import type { SessionManager } from "../session-manager";
@@ -80,6 +90,8 @@ export interface ControlServiceDeps {
   scrollbackCache: Map<string, { scrollback: string; cwd?: string }>;
   getMcpConnection: () => { port: number; token: string } | null;
   openTerminalTab: (payload: OpenTerminalTabPayload) => void;
+  /** Called whenever an agent tab's pending deferred-message inbox changes. */
+  onAgentInboxChanged?: (state: AgentInboxState) => void;
   readWebviewTerminalOutput?: (params: {
     terminalId: string;
     lines: number;
@@ -317,14 +329,22 @@ export class ControlService {
    */
   recordUserTerminalInput(terminalId: string, data: string): void {
     if (!terminalId || typeof data !== "string" || data.length === 0) return;
+    const wasTyping = this.userInputTracker.isActivelyTyping(terminalId);
     const { clearedDraft, state } = this.userInputTracker.recordInput(terminalId, data);
+    const nowTyping = this.userInputTracker.isActivelyTyping(terminalId);
+    const record = this.agentRecords.get(terminalId);
     if (state.draftDirty) {
       this.cancelDeferredFlush(terminalId);
+      if (record && record.queuedMessages.length > 0 && !wasTyping && nowTyping) {
+        this.emitAgentInboxChanged(terminalId);
+      }
       return;
     }
-    const record = this.agentRecords.get(terminalId);
     if (record && record.queuedMessages.length > 0 && (clearedDraft || !state.draftDirty)) {
       this.scheduleDeferredFlush(terminalId);
+      if (wasTyping !== nowTyping || clearedDraft) {
+        this.emitAgentInboxChanged(terminalId);
+      }
     }
   }
 
@@ -475,27 +495,40 @@ export class ControlService {
 
   /** Called from `ptyManager.onExit`. */
   handleTerminalExit(terminalId: string, exitCode: number): void {
-    this.pruneTerminalTracking(terminalId, false);
     const record = this.agentRecords.get(terminalId);
+    const hadPending = !!record && (record.queuedMessages.length > 0 || record.inbox.some((m) => m.status === "held"));
+    this.pruneTerminalTracking(terminalId, false);
     if (!record) return;
     record.exited = true;
     record.exitCode = exitCode;
     record.pendingTurnAfterSeq = undefined;
     record.queuedMessages = [];
+    for (const msg of record.inbox) {
+      if (msg.status === "queued" || msg.status === "held") {
+        msg.status = "dismissed";
+      }
+    }
+    if (hadPending) {
+      this.emitAgentInboxChanged(terminalId);
+    }
     this.notifyWaitersForTarget(terminalId);
   }
 
   /** Called when a terminal tab is explicitly closed (`killTerminal` RPC). */
   handleTerminalClosed(terminalId: string): void {
+    const record = this.agentRecords.get(terminalId);
+    const hadPending = !!record && (record.queuedMessages.length > 0 || record.inbox.some((m) => m.status === "held"));
     this.nonAgentTerminalIds.delete(terminalId);
     this.pruneTerminalTracking(terminalId, true);
-    const record = this.agentRecords.get(terminalId);
     if (record) {
       record.exited = true;
       record.pendingTurnAfterSeq = undefined;
       record.queuedMessages = [];
       this.notifyWaitersForTarget(terminalId);
       this.agentRecords.delete(terminalId);
+    }
+    if (hadPending) {
+      this.emitAgentInboxChanged(terminalId);
     }
   }
 
@@ -993,6 +1026,7 @@ export class ControlService {
           formattedText,
           inboxEntry?.id,
         );
+        this.emitAgentInboxChanged(target.id);
         return {
           targetId: target.id,
           delivered: "held",
@@ -1037,6 +1071,7 @@ export class ControlService {
       if (userTyping && !isBusyOrPrompting) {
         this.scheduleDeferredFlush(target.id);
       }
+      this.emitAgentInboxChanged(target.id);
       return {
         targetId: target.id,
         delivered: "queued",
@@ -1088,7 +1123,7 @@ export class ControlService {
     const target = this.assertControllableAgent(params.targetId);
     const limit = Math.max(1, Math.min(Math.floor(params.limit ?? MAX_INBOX_MESSAGES), 100));
     const filtered = params.pendingOnly
-      ? target.inbox.filter((m) => m.status !== "delivered")
+      ? target.inbox.filter((m) => m.status === "queued" || m.status === "held")
       : target.inbox;
     const messages =
       filtered.length <= limit ? [...filtered] : filtered.slice(filtered.length - limit);
@@ -1101,6 +1136,159 @@ export class ControlService {
       userTyping: this.userInputTracker.isActivelyTyping(target.id),
       messages,
     };
+  }
+
+  /**
+   * Snapshot of pending (queued/held) incoming agent messages for a terminal,
+   * pushed to the webview to power the in-pane pending-messages banner.
+   */
+  getPendingInboxState(terminalId: string): AgentInboxState {
+    const record = this.agentRecords.get(terminalId);
+    if (!record || record.exited || !this.deps.ptyManager.isRunning(terminalId)) {
+      return {
+        terminalId,
+        pendingCount: 0,
+        userTyping: false,
+        messages: [],
+      };
+    }
+
+    const inboxById = new Map(record.inbox.map((m) => [m.id, m]));
+    const messages: AgentPendingMessageView[] = [];
+
+    for (const msg of record.inbox) {
+      if (msg.status === "held") {
+        messages.push({
+          id: msg.id,
+          fromAgentId: msg.fromAgentId,
+          fromKind: msg.fromKind,
+          fromWorkspaceName: msg.fromWorkspaceName,
+          text: msg.text,
+          receivedAt: msg.receivedAt,
+          status: "held",
+        });
+      }
+    }
+
+    for (let i = 0; i < record.queuedMessages.length; i++) {
+      const item = record.queuedMessages[i]!;
+      const meta = item.inboxMessageId ? inboxById.get(item.inboxMessageId) : undefined;
+      messages.push({
+        id: item.inboxMessageId ?? `queued-${item.queuedAt}-${i}`,
+        fromAgentId: meta?.fromAgentId ?? item.fromAgentId,
+        fromKind: meta?.fromKind,
+        fromWorkspaceName: meta?.fromWorkspaceName,
+        text: meta?.text ?? item.rawText,
+        receivedAt: meta?.receivedAt ?? new Date(item.queuedAt).toISOString(),
+        status: "queued",
+      });
+    }
+
+    const userTyping = this.userInputTracker.isActivelyTyping(terminalId);
+    let reason: AgentInboxState["reason"];
+    if (messages.length > 0) {
+      const pid = this.deps.ptyManager.getPid(terminalId);
+      const state = pid !== undefined ? this.deps.activityTracker.activityState(pid) : undefined;
+      if (record.queuedMessages.length === 0) {
+        reason = "held";
+      } else if (userTyping) {
+        reason = "typing";
+      } else if (state === ActivityState.NeedsInput) {
+        reason = "needs_input";
+      } else {
+        reason = "working";
+      }
+    }
+
+    return {
+      terminalId,
+      pendingCount: messages.length,
+      userTyping,
+      ...(reason ? { reason } : {}),
+      messages,
+    };
+  }
+
+  /**
+   * Immediately deliver one or all queued pending messages for a terminal to
+   * its PTY, bypassing active-typing and idle deferral (invoked from the UI
+   * banner's "Deliver now" button).
+   */
+  async deliverPendingMessagesNow(
+    terminalId: string,
+    messageId?: string,
+  ): Promise<{ deliveredCount: number }> {
+    const record = this.agentRecords.get(terminalId);
+    if (!record || !this.deps.ptyManager.isRunning(record.id) || record.queuedMessages.length === 0) {
+      return { deliveredCount: 0 };
+    }
+
+    let drained: QueuedMessage[];
+    if (messageId) {
+      const idx = record.queuedMessages.findIndex((m) => m.inboxMessageId === messageId);
+      if (idx === -1) return { deliveredCount: 0 };
+      drained = record.queuedMessages.splice(idx, 1);
+    } else {
+      drained = record.queuedMessages.splice(0, record.queuedMessages.length);
+    }
+
+    if (record.queuedMessages.length === 0) {
+      this.cancelDeferredFlush(record.id);
+    }
+
+    const deliveredAt = new Date().toISOString();
+    for (const item of drained) {
+      this.updateInboxMessage(record, item.inboxMessageId, {
+        status: "delivered",
+        deliveryMethod: "manual",
+        deliveredAt,
+      });
+    }
+
+    record.pendingTurnAfterSeq = this.deps.activityTracker.getCurrentSeq();
+    this.emitAgentInboxChanged(record.id);
+
+    const combined = drained.map((m) => m.formattedText).join("\n\n");
+    await this.writeMessageToPty(record.id, combined, { raw: false, enter: true });
+    return { deliveredCount: drained.length };
+  }
+
+  /**
+   * Dismiss one or all queued pending messages so they will NOT be typed into
+   * the terminal's PTY. Their verbatim text remains archived in the inbox
+   * history with status `"dismissed"`.
+   */
+  dismissPendingMessages(
+    terminalId: string,
+    messageId?: string,
+  ): { dismissedCount: number } {
+    const record = this.agentRecords.get(terminalId);
+    if (!record || record.queuedMessages.length === 0) {
+      return { dismissedCount: 0 };
+    }
+
+    let removed: QueuedMessage[];
+    if (messageId) {
+      const idx = record.queuedMessages.findIndex((m) => m.inboxMessageId === messageId);
+      if (idx === -1) return { dismissedCount: 0 };
+      removed = record.queuedMessages.splice(idx, 1);
+    } else {
+      removed = record.queuedMessages.splice(0, record.queuedMessages.length);
+    }
+
+    for (const item of removed) {
+      this.updateInboxMessage(record, item.inboxMessageId, {
+        status: "dismissed",
+      });
+    }
+
+    if (record.queuedMessages.length === 0) {
+      this.cancelDeferredFlush(record.id);
+      this.notifyWaitersForTarget(record.id);
+    }
+
+    this.emitAgentInboxChanged(record.id);
+    return { dismissedCount: removed.length };
   }
 
   async replyToSender(params: {
@@ -1500,13 +1688,18 @@ export class ControlService {
     // If this agent just finished a turn and has queued messages waiting,
     // drain them (unless the user is actively typing) and arm pendingTurnAfterSeq
     // BEFORE waking waiters so callers waiting for idle do not resolve early.
+    let flushed = false;
     if (
       (eventType === "stop" || eventType === "idle_prompt") &&
       snapshot.state === ActivityState.Idle &&
       record.queuedMessages.length > 0 &&
       this.deps.ptyManager.isRunning(record.id)
     ) {
-      this.tryFlushQueuedMessages(record.id, snapshot.seq);
+      flushed = this.tryFlushQueuedMessages(record.id, snapshot.seq);
+    }
+
+    if (!flushed && record.queuedMessages.length > 0) {
+      this.emitAgentInboxChanged(record.id);
     }
 
     // Wake any waiters observing this agent.
@@ -1584,8 +1777,14 @@ export class ControlService {
       });
     }
     record.pendingTurnAfterSeq = activitySeq ?? this.deps.activityTracker.getCurrentSeq();
+    this.emitAgentInboxChanged(record.id);
     void this.writeMessageToPty(record.id, combined, { raw: false, enter: true });
     return true;
+  }
+
+  private emitAgentInboxChanged(terminalId: string): void {
+    if (!this.deps.onAgentInboxChanged) return;
+    this.deps.onAgentInboxChanged(this.getPendingInboxState(terminalId));
   }
 
   private notifyWaitersForTarget(targetId: string): void {
@@ -1700,6 +1899,7 @@ export class ControlService {
           if (userTyping && !isBusy) {
             this.scheduleDeferredFlush(target.id);
           }
+          this.emitAgentInboxChanged(target.id);
         } else {
           target.pendingTurnAfterSeq = this.deps.activityTracker.getCurrentSeq();
           this.updateInboxMessage(target, inboxMessageId, {
@@ -1707,6 +1907,7 @@ export class ControlService {
             deliveryMethod: "immediate",
             deliveredAt: new Date().toISOString(),
           });
+          this.emitAgentInboxChanged(target.id);
           void this.writeMessageToPty(target.id, formattedText, { raw: false, enter: true });
         }
       }, RECENT_WAITER_GRACE_MS),
@@ -1730,6 +1931,7 @@ export class ControlService {
       deliveryMethod: "woke_waiter",
       deliveredAt: new Date().toISOString(),
     });
+    this.emitAgentInboxChanged(callerId);
     return item;
   }
 

@@ -570,6 +570,11 @@ const rpc = (Electroview.defineRPC as any)({
           useLspStore.getState().applyMemorySamples(msg.samples);
         });
       },
+      agentInboxChanged: (msg: WebviewMessages["agentInboxChanged"]) => {
+        import("./store").then(({ useStore }) => {
+          useStore.getState().setAgentInboxState(msg);
+        });
+      },
       menuAction: (msg: any) => {
         Promise.all([
           import("./store"),
@@ -1294,4 +1299,10 @@ export const api = {
     filePath: string;
     workspacePath?: string;
   }) => rpcRequest.getEditorconfig(params),
+  getAgentPendingMessages: (params: { terminalId: string }): Promise<import("../../../shared/ipc-types").AgentInboxState> =>
+    rpcRequest.getAgentPendingMessages(params),
+  deliverAgentPendingMessages: (params: { terminalId: string; messageId?: string }): Promise<{ deliveredCount: number }> =>
+    rpcRequest.deliverAgentPendingMessages(params),
+  dismissAgentPendingMessages: (params: { terminalId: string; messageId?: string }): Promise<{ dismissedCount: number }> =>
+    rpcRequest.dismissAgentPendingMessages(params),
 };

@@ -115,6 +115,7 @@ function makeHarness(options: {
   readWebview?: (params: { terminalId: string; lines: number; raw?: boolean }) => Promise<any>;
   submitDelayMs?: number;
   userTypingGraceMs?: number;
+  onAgentInboxChanged?: (state: import("../../shared/ipc-types").AgentInboxState) => void;
 } = {}) {
   const tempRoot = mkdtempSync(join(tmpdir(), "tempest-ctrl-svc-"));
   const repo: SourceRepo = {
@@ -194,6 +195,7 @@ function makeHarness(options: {
     scrollbackCache,
     getMcpConnection: () => ({ port: 54321, token: "mcp-tok" }),
     openTerminalTab: (payload) => openedTabs.push(payload),
+    onAgentInboxChanged: options.onAgentInboxChanged,
     readWebviewTerminalOutput: options.readWebview,
     getControlInfoPath: () => join(tempRoot, "control.json"),
     submitDelayMs: options.submitDelayMs ?? 0,
@@ -1222,5 +1224,118 @@ describe("ControlService", () => {
     expect(writes[0]).toContain("\x1b[200~");
     expect(writes[0]).toContain("\x1b[201~");
     expect(writes[1]).toBe("\r");
+  });
+
+  it("emits live agentInboxChanged events and supports manual deliver now and dismiss actions", async () => {
+    const events: Array<import("../../shared/ipc-types").AgentInboxState> = [];
+    const h = makeHarness({
+      userTypingGraceMs: 5_000,
+      onAgentInboxChanged: (state) => events.push(state),
+    });
+    cleanups.push(h.cleanup);
+
+    h.ptyManager.registerExisting("coord-banner", 6980);
+    h.service.registerUiTerminal({
+      id: "coord-banner",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    h.activityTracker.handleEvent({
+      eventType: "stop",
+      pid: 6980,
+      cwd: h.workspaces[0]!.path,
+    });
+
+    const worker = await h.service.launchAgent({
+      agent: "codex",
+      prompt: "Audit",
+      workspace: h.workspaces[0]!.path,
+      fromAgentId: "coord-banner",
+    });
+
+    // User is actively typing -> two replies queue and push live inbox states
+    h.service.recordUserTerminalInput("coord-banner", "Half typed question");
+    await h.service.replyToSender({ callerAgentId: worker.id, message: "First finding" });
+    await h.service.replyToSender({ callerAgentId: worker.id, message: "Second finding" });
+
+    const snap = h.service.getPendingInboxState("coord-banner");
+    expect(snap.pendingCount).toBe(2);
+    expect(snap.userTyping).toBe(true);
+    expect(snap.reason).toBe("typing");
+    expect(snap.messages.map((m) => m.text)).toEqual(["First finding", "Second finding"]);
+    expect(events[events.length - 1]!.pendingCount).toBe(2);
+
+    // Dismiss the first message -> removed from queue, kept in inbox history as "dismissed"
+    const firstId = snap.messages[0]!.id;
+    const dismissed = h.service.dismissPendingMessages("coord-banner", firstId);
+    expect(dismissed.dismissedCount).toBe(1);
+    expect(h.service.getPendingInboxState("coord-banner").pendingCount).toBe(1);
+    expect(h.ptyManager.getWrites("coord-banner")).toEqual([]);
+
+    const historyAfterDismiss = h.service.getAgentMessages({ targetId: "coord-banner" });
+    expect(historyAfterDismiss.messages.find((m) => m.id === firstId)?.status).toBe("dismissed");
+    const pendingOnly = h.service.getAgentMessages({ targetId: "coord-banner", pendingOnly: true });
+    expect(pendingOnly.messages).toHaveLength(1);
+    expect(pendingOnly.messages[0]!.text).toBe("Second finding");
+
+    // Deliver remaining message immediately via "Deliver now" (even while draft is dirty)
+    const delivered = await h.service.deliverPendingMessagesNow("coord-banner");
+    expect(delivered.deliveredCount).toBe(1);
+    expect(h.service.getPendingInboxState("coord-banner").pendingCount).toBe(0);
+    expect(events[events.length - 1]!.pendingCount).toBe(0);
+    expect(h.ptyManager.getWrites("coord-banner").join("")).toContain("Second finding");
+    expect(h.ptyManager.getWrites("coord-banner").join("")).not.toContain("First finding");
+
+    const finalInbox = h.service.getAgentMessages({ targetId: "coord-banner" });
+    expect(finalInbox.messages[1]!.status).toBe("delivered");
+    expect(finalInbox.messages[1]!.deliveryMethod).toBe("manual");
+  });
+
+  it("wakes idle waiters when all queued messages are dismissed and clears banner on exit", async () => {
+    const events: Array<import("../../shared/ipc-types").AgentInboxState> = [];
+    const h = makeHarness({
+      userTypingGraceMs: 5_000,
+      onAgentInboxChanged: (state) => events.push(state),
+    });
+    cleanups.push(h.cleanup);
+
+    h.ptyManager.registerExisting("coord-dismiss", 6985);
+    h.service.registerUiTerminal({
+      id: "coord-dismiss",
+      kind: "claude",
+      workspacePath: h.workspaces[0]!.path,
+      cwd: h.workspaces[0]!.path,
+    });
+    h.activityTracker.handleEvent({
+      eventType: "stop",
+      pid: 6985,
+      cwd: h.workspaces[0]!.path,
+    });
+
+    // Queue a message while user is typing
+    h.service.recordUserTerminalInput("coord-dismiss", "typing...");
+    await h.service.sendAgentMessage({ targetId: "coord-dismiss", message: "Stale update" });
+
+    // A waiter waiting for idle cannot resolve while queue is non-empty
+    let waitResolved = false;
+    const waitPromise = h.service.waitAgent({ targetId: "coord-dismiss", sliceMs: 2_000 }).then((r) => {
+      waitResolved = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(waitResolved).toBe(false);
+
+    // Dismissing all queued messages wakes the idle waiter cleanly
+    expect(h.service.dismissPendingMessages("coord-dismiss").dismissedCount).toBe(1);
+    const waitRes = await waitPromise;
+    expect(waitRes.status).toBe("idle");
+
+    // Re-queue and exit -> banner clears via empty push
+    await h.service.sendAgentMessage({ targetId: "coord-dismiss", message: "Before exit" });
+    expect(events[events.length - 1]!.pendingCount).toBe(1);
+    h.ptyManager.exit("coord-dismiss");
+    h.service.handleTerminalExit("coord-dismiss", 0);
+    expect(events[events.length - 1]!.pendingCount).toBe(0);
   });
 });

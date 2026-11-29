@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import { isMcpEnabled, PaneTabKind } from "../../../../shared/ipc-types";
 import { TerminalInstance } from "./terminal-instance";
 import { TerminalSearchBar } from "./TerminalSearchBar";
+import { AgentInboxBanner } from "./AgentInboxBanner";
 import {
   api,
   cancelTerminalOutputHold,
@@ -375,10 +376,39 @@ export function TerminalPane({
 
       if (isMoving) return;
 
+      useStore.getState().clearAgentInboxState(terminalId);
       api.killTerminal({ id: terminalId });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [terminalId]);
+
+  const isAgentTab =
+    tabKind === PaneTabKind.Claude ||
+    tabKind === PaneTabKind.Codex ||
+    tabKind === PaneTabKind.Pi ||
+    tabKind === PaneTabKind.Antigravity;
+
+  const pendingInbox = useStore((s) =>
+    isAgentTab ? s.agentInboxByTerminalId[terminalId] : undefined,
+  );
+
+  // Hydrate any pending deferred replies that arrived before this pane mounted.
+  useEffect(() => {
+    if (!isAgentTab) return;
+    let cancelled = false;
+    api.getAgentPendingMessages({ terminalId })
+      .then((state) => {
+        if (!cancelled && state) {
+          useStore.getState().setAgentInboxState(state);
+        }
+      })
+      .catch(() => {
+        // Non-critical — live pushes via agentInboxChanged will update the store.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAgentTab, terminalId]);
 
   const [searchVisible, setSearchVisible] = useState(false);
 
@@ -449,6 +479,10 @@ export function TerminalPane({
     api.writeToTerminal(terminalId, quoted);
   }, [terminalId]);
 
+  const handleFocusTerminal = useCallback(() => {
+    instanceRef.current?.focus();
+  }, []);
+
   return (
     <div
       className="relative h-full w-full"
@@ -459,6 +493,13 @@ export function TerminalPane({
         <TerminalSearchBar
           instance={instanceRef.current}
           onClose={handleSearchClose}
+        />
+      )}
+      {pendingInbox && pendingInbox.pendingCount > 0 && (
+        <AgentInboxBanner
+          inboxState={pendingInbox}
+          offsetForSearchBar={searchVisible}
+          onFocusTerminal={handleFocusTerminal}
         />
       )}
       <div

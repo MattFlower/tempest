@@ -1142,3 +1142,23 @@ export interface LspCodeAction {
   edit?: LspWorkspaceEdit;
   command?: LspCommand;
 }
+
+// --- Agent Inbox (Pending Deferred Replies) ---
+
+export interface AgentPendingMessageView {
+  id: string;
+  fromAgentId?: string;
+  fromKind?: string;
+  fromWorkspaceName?: string;
+  text: string;
+  receivedAt: string;
+  status: "queued" | "held";
+}
+
+export interface AgentInboxState {
+  terminalId: string;
+  pendingCount: number;
+  userTyping: boolean;
+  reason?: "typing" | "working" | "needs_input" | "held";
+  messages: AgentPendingMessageView[];
+}

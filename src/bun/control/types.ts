@@ -197,8 +197,8 @@ export interface AgentInboxMessage {
   fromWorkspaceName?: string;
   text: string;
   receivedAt: string;
-  status: "queued" | "held" | "delivered";
-  deliveryMethod: "immediate" | "queued" | "woke_waiter" | "held";
+  status: "queued" | "held" | "delivered" | "dismissed";
+  deliveryMethod: "immediate" | "queued" | "woke_waiter" | "held" | "manual";
   deliveredAt?: string;
 }
 

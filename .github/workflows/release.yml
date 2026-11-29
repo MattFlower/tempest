@@ -142,6 +142,7 @@ jobs:
             depends_on macos: ">= :ventura"
 
             app "Tempest.app"
+            binary "#{appdir}/Tempest.app/Contents/Resources/app/bun/tempest"
 
             zap trash: [
               "~/Library/Application Support/com.tempest.app",

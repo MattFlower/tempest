@@ -29,6 +29,9 @@ export default {
       "src/bun/hooks/tempest-channel.ts": "bun/tempest-channel.ts",
       "src/bun/hooks/pi-tempest-extension.ts": "bun/pi-tempest-extension.ts",
       "src/cli/dist/tempest-cli.js": "bun/tempest-cli.js",
+      // Launcher the Homebrew cask links onto PATH (`binary` stanza in
+      // .github/workflows/release.yml). Keep the two paths in sync.
+      "src/cli/tempest-launcher.sh": "bun/tempest",
       "node_modules/monaco-editor/min/vs": "views/main/monaco-editor/min/vs",
       "src/vendor/monaco-vim.bundle.js": "views/main/monaco-vim.bundle.js",
     },

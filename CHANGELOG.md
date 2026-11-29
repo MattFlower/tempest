@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Terminals and agents are now hosted by `tempest-ptyd`, a small background process started on demand by Tempest, instead of by the app's main process. This is groundwork for sessions that keep running when Tempest quits; for now quitting still stops every terminal, and the daemon exits with them. Dev and installed builds use separate daemons (`~/.config/tempest/daemon/<channel>/`), the socket is user-only and token-authenticated, and if the daemon cannot start, terminals run in-process exactly as before. Set `TEMPEST_NO_DAEMON=1` to turn it off. `bun scripts/pty-bench.ts` compares throughput and keystroke latency between the two paths.
+
 ### Removed
 
 ## [0.25.0] - 2026-11-29

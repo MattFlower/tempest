@@ -1,0 +1,522 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { dirname } from "node:path";
+import { PtyHost } from "../bun/pty-host";
+import {
+  daemonPaths,
+  ensurePrivateDir,
+  isPidAlive,
+  type DaemonInfo,
+  type DaemonPaths,
+} from "./paths";
+import {
+  FRAME_INPUT,
+  FRAME_JSON,
+  FrameDecoder,
+  FrameWriter,
+  PROTOCOL_VERSION,
+  encodeJsonFrame,
+  encodeOutputFrame,
+  encodeReplayFrame,
+  type DaemonRequestEnvelope,
+  type DisconnectPolicy,
+  type TerminalDescriptor,
+} from "./protocol";
+
+// tempest-ptyd: holds PTYs so they can outlive the Tempest app.
+//
+// The daemon is deliberately dumb. It spawns what it is told to spawn with
+// exactly the environment it is given, relays bytes, and keeps a bounded ring
+// of recent output per terminal. All Tempest logic stays in the app.
+
+/** A client this far behind is dropped; it re-attaches from the ring. */
+const MAX_CLIENT_BACKLOG_BYTES = 64 * 1024 * 1024;
+const DEFAULT_IDLE_EXIT_MS = 30_000;
+const KILL_GRACE_MS = 3_000;
+
+export interface PtyDaemonOptions {
+  dir: string;
+  build: string;
+  /** How long to linger with no terminals and no client before exiting. */
+  idleExitMs?: number;
+  /** Called once the daemon has released its files and should exit. */
+  onStopped?: () => void;
+}
+
+interface Client {
+  writer: FrameWriter;
+  decoder: FrameDecoder;
+  authed: boolean;
+  socket: { end(): void };
+}
+
+interface TerminalRecord {
+  startedAt: string;
+  meta?: unknown;
+}
+
+function safeTokenEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.byteLength === bb.byteLength && timingSafeEqual(ab, bb);
+}
+
+/** True when something accepts connections on `socketPath`. */
+export async function canConnect(socketPath: string, timeoutMs = 500): Promise<boolean> {
+  if (!existsSync(socketPath)) return false;
+  return await new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (value: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    Bun.connect({
+      unix: socketPath,
+      socket: {
+        open(sock) {
+          finish(true);
+          sock.end();
+        },
+        data() {},
+        error() {
+          finish(false);
+        },
+        connectError() {
+          finish(false);
+        },
+      },
+    }).catch(() => finish(false));
+  });
+}
+
+export class PtyDaemon {
+  private readonly paths: DaemonPaths;
+  private readonly build: string;
+  private readonly idleExitMs: number;
+  private readonly onStopped?: () => void;
+  private readonly host = new PtyHost();
+  private readonly clients = new Set<Client>();
+  private readonly records = new Map<string, TerminalRecord>();
+  private readonly token = randomBytes(32).toString("hex");
+  private server: ReturnType<typeof Bun.listen> | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private disconnectPolicy: DisconnectPolicy = "kill";
+  private holdsLock = false;
+  private stopped = false;
+
+  constructor(options: PtyDaemonOptions) {
+    this.paths = daemonPaths(options.dir, options.build);
+    this.build = options.build;
+    this.idleExitMs = options.idleExitMs ?? DEFAULT_IDLE_EXIT_MS;
+    this.onStopped = options.onStopped;
+
+    this.host.onOutput((id, data, seq) => {
+      if (this.clients.size === 0) return;
+      const frame = encodeOutputFrame(id, seq, data);
+      for (const client of this.clients) {
+        if (client.authed) this.sendTo(client, frame);
+      }
+    });
+    this.host.onExit((id, code) => {
+      this.records.delete(id);
+      this.broadcast(encodeJsonFrame({ t: "ev", ev: "exit", id, code }));
+      this.updateIdleTimer();
+    });
+  }
+
+  getPaths(): DaemonPaths {
+    return this.paths;
+  }
+
+  /**
+   * Take the lock, bind the socket and publish the info file.
+   * Returns false when another live daemon already serves this build.
+   */
+  async start(): Promise<boolean> {
+    ensurePrivateDir(this.paths.dir);
+    ensurePrivateDir(dirname(this.paths.socketPath));
+
+    if (!(await this.acquireLock())) return false;
+
+    try {
+      unlinkSync(this.paths.socketPath);
+    } catch {
+      // No stale socket
+    }
+
+    const self = this;
+    this.server = Bun.listen<{ client: Client }>({
+      unix: this.paths.socketPath,
+      socket: {
+        open(socket) {
+          const client: Client = {
+            writer: new FrameWriter(socket),
+            decoder: new FrameDecoder(),
+            authed: false,
+            socket,
+          };
+          socket.data = { client };
+          self.clients.add(client);
+          self.updateIdleTimer();
+        },
+        data(socket, data) {
+          self.handleData(socket.data.client, data);
+        },
+        drain(socket) {
+          socket.data.client.writer.drain();
+        },
+        close(socket) {
+          self.handleClose(socket.data?.client);
+        },
+        error(socket, error) {
+          console.log(`[ptyd] client socket error: ${error}`);
+          self.handleClose(socket.data?.client);
+        },
+      },
+    });
+    chmodSync(this.paths.socketPath, 0o600);
+
+    const info: DaemonInfo = {
+      pid: process.pid,
+      protocol: PROTOCOL_VERSION,
+      build: this.build,
+      token: this.token,
+      socketPath: this.paths.socketPath,
+      startedAt: new Date().toISOString(),
+    };
+    const tmp = `${this.paths.infoPath}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(info, null, 2) + "\n", { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, this.paths.infoPath);
+
+    console.log(`[ptyd] pid ${process.pid} build ${this.build} listening on ${this.paths.socketPath}`);
+    this.updateIdleTimer();
+    return true;
+  }
+
+  /**
+   * One daemon per (dir, build). The lock file holds the owner's pid. A lock
+   * whose owner is dead, or alive but not answering on the socket, is stale.
+   */
+  private async acquireLock(): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const fd = openSync(this.paths.lockPath, "wx", 0o600);
+        writeSync(fd, String(process.pid));
+        closeSync(fd);
+        this.holdsLock = true;
+        return true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+      }
+
+      let ownerPid = 0;
+      try {
+        ownerPid = Number(readFileSync(this.paths.lockPath, "utf-8").trim());
+      } catch {
+        // Lock vanished between the two calls; retry.
+        continue;
+      }
+
+      if (isPidAlive(ownerPid)) {
+        // The owner may still be between taking the lock and listening.
+        for (let i = 0; i < 10; i++) {
+          if (await canConnect(this.paths.socketPath, 200)) return false;
+          if (!isPidAlive(ownerPid)) break;
+          await Bun.sleep(100);
+        }
+        if (await canConnect(this.paths.socketPath, 200)) return false;
+      }
+
+      console.log(`[ptyd] removing stale lock held by pid ${ownerPid}`);
+      try {
+        unlinkSync(this.paths.lockPath);
+      } catch {
+        // Someone else removed it
+      }
+    }
+    return false;
+  }
+
+  private sendTo(client: Client, frame: Uint8Array): void {
+    client.writer.send(frame);
+    if (client.writer.backlog > MAX_CLIENT_BACKLOG_BYTES) {
+      console.log("[ptyd] dropping client that fell too far behind");
+      this.handleClose(client);
+      try {
+        client.socket.end();
+      } catch {
+        // Already closed
+      }
+    }
+  }
+
+  private broadcast(frame: Uint8Array): void {
+    for (const client of this.clients) {
+      if (client.authed) this.sendTo(client, frame);
+    }
+  }
+
+  private handleData(client: Client, data: Uint8Array): void {
+    let frames;
+    try {
+      frames = client.decoder.push(data);
+    } catch (err) {
+      console.log(`[ptyd] malformed stream from client: ${err}`);
+      client.socket.end();
+      return;
+    }
+    for (const frame of frames) {
+      if (frame.type === FRAME_INPUT) {
+        if (client.authed) this.host.write(frame.id, frame.data);
+        continue;
+      }
+      if (frame.type !== FRAME_JSON) continue;
+      const message = frame.message;
+      if (message.t !== "req") continue;
+      try {
+        this.handleRequest(client, message);
+      } catch (err) {
+        this.respond(client, message.rid, { ok: false, error: String(err) });
+      }
+    }
+  }
+
+  private respond(
+    client: Client,
+    rid: number | undefined,
+    body: { ok: boolean; error?: string; [key: string]: unknown },
+  ): void {
+    if (rid === undefined) return;
+    this.sendTo(client, encodeJsonFrame({ t: "res", rid, ...body }));
+  }
+
+  private handleRequest(client: Client, req: DaemonRequestEnvelope): void {
+    if (req.op === "hello") {
+      if (typeof req.token !== "string" || !safeTokenEqual(req.token, this.token)) {
+        this.respond(client, req.rid, { ok: false, error: "unauthorized" });
+        client.socket.end();
+        return;
+      }
+      client.authed = true;
+      if (req.onDisconnect === "keep" || req.onDisconnect === "kill") {
+        this.disconnectPolicy = req.onDisconnect;
+      }
+      this.respond(client, req.rid, {
+        ok: true,
+        protocol: PROTOCOL_VERSION,
+        daemon: { pid: process.pid, build: this.build },
+        terminals: this.describeTerminals(),
+      });
+      return;
+    }
+
+    if (!client.authed) {
+      this.respond(client, req.rid, { ok: false, error: "unauthorized" });
+      client.socket.end();
+      return;
+    }
+
+    switch (req.op) {
+      case "list":
+        this.respond(client, req.rid, { ok: true, terminals: this.describeTerminals() });
+        return;
+
+      case "spawn": {
+        const result = this.host.spawn({
+          id: req.id,
+          command: req.command,
+          cwd: req.cwd,
+          env: req.env,
+          cols: req.cols,
+          rows: req.rows,
+        });
+        if (result.success) {
+          this.records.set(req.id, { startedAt: new Date().toISOString(), meta: req.meta });
+          this.updateIdleTimer();
+        }
+        this.respond(client, req.rid, { ok: result.success, error: result.error, pid: result.pid });
+        return;
+      }
+
+      case "attach": {
+        const buffered = this.host.getBufferedOutput(req.id);
+        const exitCode = this.host.getExitCode(req.id);
+        if (!buffered && exitCode === undefined) {
+          this.respond(client, req.rid, { ok: false, error: `Terminal ${req.id} is not running` });
+          return;
+        }
+        if (req.rid !== undefined && buffered) {
+          this.sendTo(client, encodeReplayFrame(req.rid, buffered.seq, buffered.data));
+        }
+        this.respond(client, req.rid, {
+          ok: true,
+          seq: buffered?.seq ?? 0,
+          running: this.host.isRunning(req.id),
+          exitCode,
+        });
+        return;
+      }
+
+      case "resize":
+        this.host.resize(req.id, req.cols, req.rows);
+        this.respond(client, req.rid, { ok: true });
+        return;
+
+      case "kill":
+        this.host.kill(req.id);
+        this.respond(client, req.rid, { ok: true });
+        return;
+
+      case "setMeta": {
+        const record = this.records.get(req.id);
+        if (record) record.meta = req.meta;
+        this.respond(client, req.rid, { ok: !!record });
+        return;
+      }
+
+      case "shutdown":
+        if (req.killAll) {
+          void this.killAllAndWait().then((remaining) => {
+            this.respond(client, req.rid, { ok: true, remaining });
+            this.stop();
+          });
+        } else {
+          this.respond(client, req.rid, { ok: true, remaining: this.host.size });
+          if (this.host.size === 0) this.stop();
+        }
+        return;
+
+      default:
+        this.respond(client, (req as { rid?: number }).rid, {
+          ok: false,
+          error: `unknown op ${(req as { op?: string }).op}`,
+        });
+    }
+  }
+
+  private describeTerminals(): TerminalDescriptor[] {
+    return this.host.list().map((t) => {
+      const record = this.records.get(t.id);
+      return {
+        ...t,
+        startedAt: record?.startedAt ?? "",
+        meta: record?.meta,
+      };
+    });
+  }
+
+  /**
+   * Hang up every terminal, then SIGKILL whatever is still alive after a
+   * grace period. Each PTY child leads its own session, so signalling the
+   * negative pid reaches everything it started in that process group.
+   * Resolves with the number of terminals that would not die.
+   */
+  private async killAllAndWait(): Promise<number> {
+    const pids = this.host.list().map((t) => t.pid);
+    this.host.killAll();
+    const deadline = Date.now() + KILL_GRACE_MS;
+    while (this.host.size > 0 && Date.now() < deadline) {
+      await Bun.sleep(25);
+    }
+    for (const pid of pids) {
+      for (const target of [-pid, pid]) {
+        try {
+          process.kill(target, "SIGKILL");
+        } catch {
+          // Already gone
+        }
+      }
+    }
+    const hardDeadline = Date.now() + 1_000;
+    while (this.host.size > 0 && Date.now() < hardDeadline) {
+      await Bun.sleep(25);
+    }
+    return this.host.size;
+  }
+
+  private handleClose(client: Client | undefined): void {
+    if (!client || !this.clients.delete(client)) return;
+    const hasAuthedClient = Array.from(this.clients).some((c) => c.authed);
+    if (client.authed && !hasAuthedClient && this.disconnectPolicy === "kill" && this.host.size > 0) {
+      console.log(`[ptyd] last client left; stopping ${this.host.size} terminal(s)`);
+      void this.killAllAndWait().then(() => this.updateIdleTimer());
+    }
+    this.updateIdleTimer();
+  }
+
+  private updateIdleTimer(): void {
+    if (this.stopped) return;
+    const idle = this.clients.size === 0 && this.host.size === 0;
+    if (!idle) {
+      if (this.idleTimer) {
+        clearTimeout(this.idleTimer);
+        this.idleTimer = null;
+      }
+      return;
+    }
+    if (this.idleTimer) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.clients.size === 0 && this.host.size === 0) {
+        console.log("[ptyd] idle; exiting");
+        this.stop();
+      }
+    }, this.idleExitMs);
+  }
+
+  /** Stop every terminal and exit. Used for SIGTERM. */
+  async terminate(): Promise<void> {
+    await this.killAllAndWait();
+    this.stop();
+  }
+
+  /** Release the socket, info file and lock. Does not touch terminals. */
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    for (const client of this.clients) {
+      try {
+        client.socket.end();
+      } catch {
+        // Already closed
+      }
+    }
+    this.clients.clear();
+    try {
+      this.server?.stop(true);
+    } catch {
+      // Already stopped
+    }
+    this.server = null;
+
+    const files = [this.paths.socketPath, this.paths.infoPath];
+    if (this.holdsLock) files.push(this.paths.lockPath);
+    for (const file of files) {
+      try {
+        unlinkSync(file);
+      } catch {
+        // Already removed
+      }
+    }
+    this.holdsLock = false;
+    this.onStopped?.();
+  }
+}

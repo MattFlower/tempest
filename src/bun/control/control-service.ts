@@ -894,7 +894,7 @@ export class ControlService {
       parentAgentId,
     });
 
-    const created = this.deps.ptyManager.create({
+    const created = await this.deps.ptyManager.create({
       id: terminalId,
       command,
       cwd: workspacePath,

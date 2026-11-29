@@ -39,7 +39,7 @@ describe("PtyManager", () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  test("ignores stale onExit callbacks from an old process after terminal id reuse", () => {
+  test("ignores stale onExit callbacks from an old process after terminal id reuse", async () => {
     const spawnCalls: SpawnCall[] = [];
 
     let pid = 1000;
@@ -52,7 +52,7 @@ describe("PtyManager", () => {
     const exits: Array<{ id: string; code: number }> = [];
     manager.onExit((id, code) => exits.push({ id, code }));
 
-    const firstCreate = manager.create({
+    const firstCreate = await manager.create({
       id: "term-1",
       command: ["/bin/zsh", "-l"],
       cwd: tempDir,
@@ -69,7 +69,7 @@ describe("PtyManager", () => {
     expect(spawnCalls[0]!.proc.kill).toHaveBeenCalledTimes(1);
     expect(manager.isRunning("term-1")).toBeTrue();
 
-    const createWhileTerminating = manager.create({
+    const createWhileTerminating = await manager.create({
       id: "term-1",
       command: ["/bin/zsh", "-l"],
       cwd: tempDir,
@@ -84,7 +84,7 @@ describe("PtyManager", () => {
     expect(manager.isRunning("term-1")).toBeFalse();
     expect(exits).toEqual([{ id: "term-1", code: 0 }]);
 
-    const secondCreate = manager.create({
+    const secondCreate = await manager.create({
       id: "term-1",
       command: ["/bin/zsh", "-l"],
       cwd: tempDir,
@@ -108,7 +108,7 @@ describe("PtyManager", () => {
     ]);
   });
 
-  test("cleans preallocated state when spawn throws during create", () => {
+  test("cleans preallocated state when spawn throws during create", async () => {
     (Bun as any).spawn = mock(() => {
       throw new Error("spawn failed");
     });
@@ -117,7 +117,7 @@ describe("PtyManager", () => {
     console.error = mock(() => {}) as any;
 
     try {
-      const result = manager.create({
+      const result = await manager.create({
         id: "fail-id",
         command: ["/bin/zsh", "-l"],
         cwd: tempDir,
@@ -129,7 +129,7 @@ describe("PtyManager", () => {
       expect(result.error).toContain("spawn failed");
 
       // White-box: verify no leaked internal state after failed spawn.
-      const internal = manager as any;
+      const internal = (manager as any).local;
       expect(internal.seqCounters.has("fail-id")).toBeFalse();
     } finally {
       console.error = originalConsoleError;
@@ -141,7 +141,7 @@ describe("PtyManager", () => {
     });
     (Bun as any).spawn = successfulSpawn;
 
-    const retry = manager.create({
+    const retry = await manager.create({
       id: "fail-id",
       command: ["/bin/zsh", "-l"],
       cwd: tempDir,
@@ -171,7 +171,7 @@ describe("PtyManager", () => {
       TEMPEST_CONTROL_INFO: "/tmp/control.json",
     }));
 
-    const res = manager.create({
+    const res = await manager.create({
       id: "buf-term",
       command: ["/bin/zsh", "-l"],
       cwd: tempDir,
@@ -202,7 +202,7 @@ describe("PtyManager", () => {
     expect(manager.getExitCode("buf-term")).toBe(42);
   });
 
-  test("omits env keys explicitly set to undefined so outer TEMPEST_* vars do not leak", () => {
+  test("omits env keys explicitly set to undefined so outer TEMPEST_* vars do not leak", async () => {
     let capturedEnv: Record<string, string | undefined> | undefined;
     const prevAgentId = process.env.TEMPEST_AGENT_ID;
     process.env.TEMPEST_AGENT_ID = "outer-agent";
@@ -213,7 +213,7 @@ describe("PtyManager", () => {
         return makeFakeProc(3001);
       });
 
-      const res = manager.create({
+      const res = await manager.create({
         id: "shell-clean",
         command: ["/bin/zsh", "-l"],
         cwd: tempDir,

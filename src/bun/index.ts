@@ -9,8 +9,11 @@ import { VCSType } from "../shared/ipc-types";
 import { readdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { homedir, networkInterfaces } from "node:os";
-import { BrowserWindow, BrowserView, ApplicationMenu, Utils } from "electrobun/main";
+import { BrowserWindow, BrowserView, ApplicationMenu, Utils, BuildConfig } from "electrobun/main";
 import { PtyManager } from "./pty-manager";
+import { DaemonBackend, computeDaemonBuild, resolveDaemonScriptPath } from "./pty-daemon-client";
+import { daemonDir } from "../daemon/paths";
+import { TEMPEST_DIR } from "./config/paths";
 import { SessionManager } from "./session-manager";
 import { MacKeychain, isValidEnvVarName } from "./keychain";
 import { BookmarkManager } from "./browser/bookmark-manager";
@@ -121,6 +124,27 @@ const findInFilesSearcher = new FindInFilesSearcher();
 
 // --- Stream A: Terminal + Session ---
 const ptyManager = new PtyManager();
+// Host terminals in tempest-ptyd when it is available. Any failure here or
+// later leaves terminals in-process, exactly as before the daemon existed.
+// TEMPEST_NO_DAEMON=1 turns the daemon off.
+try {
+  const daemonScript = process.env.TEMPEST_NO_DAEMON === "1" ? null : resolveDaemonScriptPath();
+  if (daemonScript) {
+    ptyManager.setDaemonBackend(
+      new DaemonBackend({
+        dir: daemonDir(TEMPEST_DIR, BuildConfig.getSync().channel),
+        build: computeDaemonBuild(daemonScript),
+        scriptPath: daemonScript,
+        // Stage 1: quitting still stops every terminal.
+        onDisconnect: "kill",
+      }),
+    );
+  } else {
+    console.log("[main] tempest-ptyd disabled or not bundled; terminals run in-process");
+  }
+} catch (err) {
+  console.error("[main] tempest-ptyd setup failed; terminals run in-process:", err);
+}
 // Keychain for Pi agent secrets (macOS only; other platforms throw on use).
 const keychain = new MacKeychain();
 // SessionManager starts with defaults, updated with real config after async load
@@ -793,14 +817,14 @@ const rpc: any = (BrowserView.defineRPC as any)({
   handlers: {
     requests: {
       // --- Terminal (Stream A) ---
-      createTerminal: (params: any) => {
+      createTerminal: async (params: any) => {
         const contextEnv = controlService.buildPtyContextEnv({
           terminalId: params.id,
           cwd: params.cwd,
           workspacePath: params.workspacePath,
           kind: params.kind,
         });
-        const res = ptyManager.create({
+        const res = await ptyManager.create({
           ...params,
           env: { ...contextEnv, ...params.env },
         });

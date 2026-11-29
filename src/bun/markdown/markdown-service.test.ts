@@ -140,11 +140,16 @@ describe("watchMarkdownFile", () => {
       changedContent = content;
     });
 
-    // Modify the file
-    await Bun.write(filePath, "# Modified");
-
-    // Wait for the watcher to fire (fs.watch is async)
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // fs.watch attaches asynchronously (FSEvents on macOS), so a write made
+    // right after watchMarkdownFile() can land before the watcher is live and
+    // never be reported. Keep rewriting until the callback sees the new
+    // content rather than relying on a single write and a fixed sleep.
+    const sawModified = () => changedContent !== null && /Modified/.test(changedContent);
+    const deadline = Date.now() + 5000;
+    while (!sawModified() && Date.now() < deadline) {
+      await Bun.write(filePath, "# Modified");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
 
     expect(changedPath!).toBe(filePath);
     expect(changedContent!).toContain("<!DOCTYPE html>");

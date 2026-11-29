@@ -191,7 +191,8 @@ describe("tempest-ptyd", () => {
     expect(second.runningIds()).toEqual(["t1"]);
     expect(second.getPid("t1")).toBe(res.pid!);
 
-    expect(await second.refreshBufferedOutput("t1")).toBeTrue();
+    expect(await second.syncAdopted("t1")).toEqual({ truncated: false, altScreen: false, cols: 80, rows: 24 });
+    expect(await second.syncAdopted("t1")).toBeNull();
     expect(text(second, "t1")).toContain("before");
     expect(second.getBufferedOutput("t1")!.seq).toBe(seqBefore);
 
@@ -206,6 +207,33 @@ describe("tempest-ptyd", () => {
     await waitFor(() => !isPidAlive(pid), "daemon exit after shutdown");
     // A deliberate shutdown reports exits; a deliberate close() would not.
     expect(exits).toEqual(["t1"]);
+  });
+
+  test("a truncated ring is replayed with the terminal modes that left it", async () => {
+    const first = backend({ onDisconnect: "keep" });
+    await first.ensureConnected(true);
+    await first.spawn({
+      id: "t1",
+      // Set bracketed paste and the alternate screen, then push them out of the ring.
+      command: [
+        "/bin/sh",
+        "-c",
+        "printf '\\033[?2004h\\033[?1049h'; head -c 1500000 /dev/zero | tr '\\0' 'x'; echo; echo END-MARK; cat",
+      ],
+      cwd: root,
+      env: ENV,
+      cols: 90,
+      rows: 30,
+    });
+    await waitFor(() => text(first, "t1").includes("END-MARK"), "bulk output");
+    first.close();
+
+    const second = backend({ onDisconnect: "keep", scriptPath: null });
+    await second.ensureConnected(false);
+    expect(await second.syncAdopted("t1")).toEqual({ truncated: true, altScreen: true, cols: 90, rows: 30 });
+    const replay = text(second, "t1");
+    expect(replay.startsWith("\x1b[?1049h\x1b[?2004h")).toBeTrue();
+    expect(replay).toContain("END-MARK");
   });
 
   test("shutdown also stops background children of a terminal", async () => {

@@ -9,7 +9,7 @@ import { VCSType } from "../shared/ipc-types";
 import { readdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { homedir, networkInterfaces } from "node:os";
-import { BrowserWindow, BrowserView, ApplicationMenu, Utils, BuildConfig } from "electrobun/main";
+import Electrobun, { BrowserWindow, BrowserView, ApplicationMenu, Utils, BuildConfig } from "electrobun/main";
 import { PtyManager } from "./pty-manager";
 import { DaemonBackend, computeDaemonBuild, resolveDaemonScriptPath } from "./pty-daemon-client";
 import { daemonDir } from "../daemon/paths";
@@ -135,8 +135,9 @@ try {
         dir: daemonDir(TEMPEST_DIR, BuildConfig.getSync().channel),
         build: computeDaemonBuild(daemonScript),
         scriptPath: daemonScript,
-        // Stage 1: quitting still stops every terminal.
-        onDisconnect: "kill",
+        // Terminals outlive the app. Whether a normal quit stops them is
+        // decided in shutdown() from the `sessionsOnQuit` setting.
+        onDisconnect: "keep",
       }),
     );
   } else {
@@ -145,6 +146,19 @@ try {
 } catch (err) {
   console.error("[main] tempest-ptyd setup failed; terminals run in-process:", err);
 }
+// Terminals a previous run of the app left running. Resolved before the
+// webview is given its restored layout, so live tabs reattach instead of
+// starting a second copy of the agent.
+const adoptedTerminals: Promise<string[]> = ptyManager
+  .adoptRunningTerminals()
+  .then((ids) => {
+    if (ids.length > 0) console.log(`[main] Found ${ids.length} terminal(s) still running`);
+    return ids;
+  })
+  .catch((err) => {
+    console.error("[main] Looking for running terminals failed:", err);
+    return [];
+  });
 // Keychain for Pi agent secrets (macOS only; other platforms throw on use).
 const keychain = new MacKeychain();
 // SessionManager starts with defaults, updated with real config after async load
@@ -614,6 +628,8 @@ function enrichTreeWithShellCwds(node: any): void {
 async function enrichStateForWebview(state: any): Promise<any> {
   if (!state?.workspaces) return state;
 
+  await adoptedTerminals;
+
   const ids = new Set<string>();
   const hydrateCodexAndCollectTerminalIds = (node: any, workspacePath: string): void => {
     if (!node) return;
@@ -630,7 +646,12 @@ async function enrichStateForWebview(state: any): Promise<any> {
           const id = codexSessionWatcher.lookupLatestByCwd(workspacePath);
           if (id) tab.sessionID = id;
         }
-        if (tab.terminalId) ids.add(tab.terminalId);
+        if (tab.terminalId) {
+          ids.add(tab.terminalId);
+          // Still running from before this launch: the webview keeps the
+          // terminal id and attaches, instead of resuming by session id.
+          if (ptyManager.isRunning(tab.terminalId)) tab.live = true;
+        }
       }
     } else if (node.type === "split" && node.children) {
       for (const child of node.children) {
@@ -844,10 +865,33 @@ const rpc: any = (BrowserView.defineRPC as any)({
         }
         return res;
       },
-      attachTerminal: (params: any) => {
+      attachTerminal: async (params: any) => {
+        // First attach to a terminal that was already running at launch:
+        // fetch its output from the daemon before replaying it.
+        const adopted = await ptyManager.syncAdopted(params.id);
         if (ptyManager.isRunning(params.id)) {
-          ptyManager.resize(params.id, params.cols, params.rows);
+          if (adopted) {
+            console.log(
+              `[main] Reattached terminal ${params.id} (pid ${ptyManager.getPid(params.id)}${adopted.truncated ? ", older output dropped" : ""})`,
+            );
+          }
+          if (adopted && params.kind) {
+            controlService.registerUiTerminal({
+              id: params.id,
+              kind: params.kind,
+              workspacePath: params.workspacePath,
+              cwd: params.cwd ?? params.workspacePath,
+            });
+          }
           const buffered = ptyManager.getBufferedOutput(params.id);
+          const sameSize = adopted?.cols === params.cols && adopted?.rows === params.rows;
+          if (adopted?.truncated && adopted.altScreen && sameSize && params.rows > 1) {
+            // The replay starts partway through a full-screen program's
+            // output and the size is unchanged, so nothing would make it
+            // repaint. A resize away and back does.
+            ptyManager.resize(params.id, params.cols, params.rows - 1);
+          }
+          ptyManager.resize(params.id, params.cols, params.rows);
           return {
             success: true,
             replayBase64: buffered ? Buffer.from(buffered.data).toString("base64") : "",
@@ -2175,6 +2219,14 @@ const rpc: any = (BrowserView.defineRPC as any)({
         }
       },
 
+      paneTreesRestored: (msg: any) => {
+        for (const entry of msg?.trees ?? []) {
+          enrichTreeWithSessionIds(entry.tree, entry.workspacePath);
+          sessionStateManager.savePaneState(entry.workspacePath, entry.tree);
+        }
+        void sessionStateManager.flush();
+      },
+
       // --- Terminal scrollback persistence ---
       terminalScrollbackUpdate: (msg: any) => {
         const { entries } = msg as {
@@ -2675,7 +2727,12 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
 // --- Shutdown cleanup (Stream A + D) ---
 let shutdownPromise: Promise<void> | null = null;
 
-async function shutdown() {
+/**
+ * `sessions` says what happens to running terminals: "keep" leaves them in
+ * tempest-ptyd for the next launch, "stop" ends them. Defaults to the
+ * `sessionsOnQuit` setting.
+ */
+async function shutdown(sessions?: "keep" | "stop") {
   if (shutdownPromise) return shutdownPromise;
 
   shutdownPromise = (async () => {
@@ -2687,7 +2744,12 @@ async function shutdown() {
 
     // Collect final scrollback from webview before killing PTYs
     try {
-      const result = await (win.webview.rpc as any).request.getTerminalScrollback();
+      // The window may already be gone (quit by closing the last window), in
+      // which case this request would never be answered.
+      const result = await Promise.race([
+        (win.webview.rpc as any).request.getTerminalScrollback(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+      ]);
       if (result?.entries) {
         const cwds = new Map<string, string>();
         const writes: Array<Promise<void>> = [];
@@ -2722,7 +2784,17 @@ async function shutdown() {
       scrollbackGcTimer = null;
     }
 
-    ptyManager.killAll();
+    // By default terminals keep running in tempest-ptyd and the next launch
+    // reattaches. In-process terminals (no daemon) end with this process
+    // either way.
+    if ((sessions ?? workspaceManager.getConfig().sessionsOnQuit ?? "keep") === "stop") {
+      const remaining = await ptyManager.stopAll();
+      if (remaining !== 0) {
+        console.warn(`[main] ${remaining} terminal(s) could not be confirmed stopped`);
+      }
+    } else {
+      ptyManager.detach();
+    }
     await sessionStateManager.flush();
     sessionStateManager.stopAutoSave();
     hookListener.stop();
@@ -2745,8 +2817,36 @@ async function shutdown() {
   return shutdownPromise;
 }
 
-process.once("SIGINT", () => { void shutdown().finally(() => process.exit(0)); });
-process.once("SIGTERM", () => { void shutdown().finally(() => process.exit(0)); });
-process.on("beforeExit", async () => { await shutdown(); });
+// Every way of quitting (Cmd+Q, closing the last window, SIGINT/SIGTERM)
+// reaches Electrobun's quit(), which raises `before-quit` and then exits
+// natively without waiting for anything asynchronous. So the first request
+// is declined, shutdown() runs to completion while the process is still
+// whole, and then the quit is issued again and allowed through.
+let quitApproved = false;
+let quitInProgress = false;
+
+function quitTempest(sessions?: "keep" | "stop"): void {
+  if (quitInProgress) return;
+  quitInProgress = true;
+  // A hung shutdown step must not make the app unquittable.
+  const forceTimer = setTimeout(() => {
+    console.warn("[main] Shutdown did not finish in time; quitting anyway");
+    quitApproved = true;
+    Utils.quit();
+  }, 15_000);
+  void shutdown(sessions)
+    .catch((err) => console.error("[main] Shutdown failed:", err))
+    .finally(() => {
+      clearTimeout(forceTimer);
+      quitApproved = true;
+      Utils.quit();
+    });
+}
+
+(Electrobun.events as any).on("before-quit", (event: any) => {
+  if (quitApproved) return;
+  event.response = { allow: false };
+  quitTempest();
+});
 
 console.log("[main] Tempest started");

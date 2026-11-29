@@ -257,6 +257,12 @@ export interface AppConfig {
   lspDisabled?: boolean;
   // Disable footer subscription quota widget and background provider polling.
   subscriptionQuotasDisabled?: boolean;
+  /**
+   * What happens to terminals and agents when Tempest quits. "keep" (the
+   * default) leaves them running in the background so the next launch
+   * reattaches; "stop" ends them, as Tempest did before live sessions.
+   */
+  sessionsOnQuit?: "keep" | "stop";
   /** Formatter system configuration. */
   formatting?: FormattingConfig;
   /** Save-time cleanup (trim trailing whitespace, ensure final newline).
@@ -504,6 +510,8 @@ export interface PaneTabState {
   scrollbackContent?: string; // Serialized terminal scrollback for session restore
   /** Persisted "done, not yet seen" marker for coding-agent tabs across restarts. */
   unseenDone?: boolean;
+  /** Transient, set by the backend on load: this tab's terminal is still running and should be reattached, not restarted. */
+  live?: boolean;
 }
 
 // --- Usage Tracking ---

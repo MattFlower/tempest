@@ -11,9 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Tempest's shutdown now runs to completion on every kind of quit (Cmd+Q, closing the last window, SIGINT/SIGTERM). Under Electrobun 2 the app exited before the final scrollback save, session-state flush and socket cleanup had finished.
+- A Tempest started with `TEMPEST_CONFIG_DIR` (tests, a dev build beside the installed app) uses its own hook socket instead of taking over `/tmp/tempest-<uid>.sock` from the other instance.
+- Restored tabs report their new terminal ids to the backend immediately, so a quit before the next layout change no longer saves stale ids.
+
 ### Changed
 
-- Terminals and agents are now hosted by `tempest-ptyd`, a small background process started on demand by Tempest, instead of by the app's main process. This is groundwork for sessions that keep running when Tempest quits; for now quitting still stops every terminal, and the daemon exits with them. Dev and installed builds use separate daemons (`~/.config/tempest/daemon/<channel>/`), the socket is user-only and token-authenticated, and if the daemon cannot start, terminals run in-process exactly as before. Set `TEMPEST_NO_DAEMON=1` to turn it off. `bun scripts/pty-bench.ts` compares throughput and keystroke latency between the two paths.
+- Terminals and agents now keep running when Tempest quits, crashes or is updated. They are hosted by `tempest-ptyd`, a small background process Tempest starts on demand, and the next launch reattaches each restored tab to the same running process and replays the output it missed, instead of repainting saved scrollback and resuming the agent by session id. A tab whose terminal is gone (reboot, daemon stopped) is restored the way it always was. Set `"sessionsOnQuit": "stop"` in `config.json` to stop every session on quit as before. Dev and installed builds use separate daemons (`~/.config/tempest/daemon/<channel>/`), the socket is user-only and token-authenticated, the daemon exits when it has no terminals and no client, and if it cannot start, terminals run in-process exactly as before (`TEMPEST_NO_DAEMON=1` forces that). `bun scripts/pty-bench.ts` compares throughput and keystroke latency between the two paths.
+  - Not yet carried across a relaunch: a surviving agent's Tempest MCP tools and its agent-control parent/inbox state, and activity changes that happened while Tempest was closed.
 
 ### Removed
 

@@ -89,13 +89,19 @@ export function App() {
       const store = useStore.getState();
 
       // Restore pane trees for each workspace
+      const restored: Array<{ workspacePath: string; tree: any }> = [];
       for (const [wsPath, wsPaneState] of Object.entries(state.workspaces)) {
         const ws = wsPaneState as any;
         if (ws.paneTree) {
           const tree = fromNodeState(ws.paneTree);
           store.setPaneTree(wsPath, tree);
+          restored.push({ workspacePath: wsPath, tree: toNodeState(tree) });
         }
       }
+      // Tell the backend which terminal ids the restored tabs now use, so a
+      // quit or crash before the next layout change still saves ids that
+      // match the running terminals.
+      if (restored.length > 0) api.notifyPaneTreesRestored(restored);
 
       // Restore selected workspace
       if (state.selectedWorkspacePath) {

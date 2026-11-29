@@ -5,7 +5,7 @@ import { statSync } from "node:fs";
 // It deals in raw bytes and a fully resolved environment; env merging and
 // base64 encoding for the webview live in PtyManager.
 
-export const MAX_RING_BUFFER_BYTES = 512 * 1024;
+export const MAX_RING_BUFFER_BYTES = 1024 * 1024;
 const MAX_EXITED_RING_BUFFERS = 32;
 
 /** Bounded buffer of a terminal's most recent raw output. */
@@ -14,6 +14,8 @@ export class OutputRing {
   private totalBytes = 0;
   /** Sequence number of the newest chunk appended (0 when empty). */
   seq = 0;
+  /** True once older output has been dropped, so a snapshot starts mid-stream. */
+  truncated = false;
 
   constructor(private readonly maxBytes: number = MAX_RING_BUFFER_BYTES) {}
 
@@ -25,20 +27,23 @@ export class OutputRing {
     while (this.totalBytes > this.maxBytes && this.chunks.length > 1) {
       const removed = this.chunks.shift()!;
       this.totalBytes -= removed.byteLength;
+      this.truncated = true;
     }
     if (this.totalBytes > this.maxBytes && this.chunks.length === 1) {
       const only = this.chunks[0]!;
       this.chunks[0] = only.slice(only.byteLength - this.maxBytes);
       this.totalBytes = this.chunks[0]!.byteLength;
+      this.truncated = true;
     }
   }
 
   /** Replace the contents with a snapshot that covers output up to `seq`. */
-  reset(data: Uint8Array, seq: number): void {
+  reset(data: Uint8Array, seq: number, truncated = false): void {
     this.chunks = [];
     this.totalBytes = 0;
-    this.seq = seq;
     if (data.byteLength > 0) this.append(data, seq);
+    this.seq = seq;
+    this.truncated = truncated;
   }
 
   snapshot(): Uint8Array {
@@ -121,7 +126,7 @@ export class PtyHost {
   }
 
   /** Return all buffered raw PTY bytes + the latest sequence number for a terminal. */
-  getBufferedOutput(id: string): { data: Uint8Array; seq: number } | null {
+  getBufferedOutput(id: string): { data: Uint8Array; seq: number; truncated: boolean } | null {
     // Flush any queued microtask output first so replay + seq are exact.
     if (this.pendingFlush.has(id)) {
       this.flushOutput(id);
@@ -129,11 +134,11 @@ export class PtyHost {
     const ring = this.ringBuffers.get(id);
     if (!ring) {
       if (this.terminals.has(id)) {
-        return { data: new Uint8Array(0), seq: this.seqCounters.get(id) ?? 0 };
+        return { data: new Uint8Array(0), seq: this.seqCounters.get(id) ?? 0, truncated: false };
       }
       return null;
     }
-    return { data: ring.snapshot(), seq: ring.seq };
+    return { data: ring.snapshot(), seq: ring.seq, truncated: ring.truncated };
   }
 
   private emitOutput(id: string, data: Uint8Array | string) {

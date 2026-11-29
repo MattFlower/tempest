@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import { PtyHost } from "../bun/pty-host";
+import { ModeTracker } from "./mode-tracker";
 import {
   daemonPaths,
   ensurePrivateDir,
@@ -63,6 +64,8 @@ interface Client {
 interface TerminalRecord {
   startedAt: string;
   meta?: unknown;
+  /** Modes set by output that may already have left the ring. */
+  modes: ModeTracker;
 }
 
 function safeTokenEqual(a: string, b: string): boolean {
@@ -124,6 +127,7 @@ export class PtyDaemon {
     this.onStopped = options.onStopped;
 
     this.host.onOutput((id, data, seq) => {
+      this.records.get(id)?.modes.feed(data);
       if (this.clients.size === 0) return;
       const frame = encodeOutputFrame(id, seq, data);
       for (const client of this.clients) {
@@ -345,7 +349,11 @@ export class PtyDaemon {
           rows: req.rows,
         });
         if (result.success) {
-          this.records.set(req.id, { startedAt: new Date().toISOString(), meta: req.meta });
+          this.records.set(req.id, {
+            startedAt: new Date().toISOString(),
+            meta: req.meta,
+            modes: new ModeTracker(),
+          });
           this.updateIdleTimer();
         }
         this.respond(client, req.rid, { ok: result.success, error: result.error, pid: result.pid });
@@ -359,14 +367,32 @@ export class PtyDaemon {
           this.respond(client, req.rid, { ok: false, error: `Terminal ${req.id} is not running` });
           return;
         }
+        const modes = this.records.get(req.id)?.modes;
+        const truncated = buffered?.truncated === true;
         if (req.rid !== undefined && buffered) {
-          this.sendTo(client, encodeReplayFrame(req.rid, buffered.seq, buffered.data));
+          // A ring that has dropped its beginning no longer contains the
+          // sequences that set the terminal's modes, so put them back first.
+          let data = buffered.data;
+          if (truncated && modes) {
+            const preamble = modes.preamble();
+            if (preamble.byteLength > 0) {
+              data = new Uint8Array(preamble.byteLength + buffered.data.byteLength);
+              data.set(preamble, 0);
+              data.set(buffered.data, preamble.byteLength);
+            }
+          }
+          this.sendTo(client, encodeReplayFrame(req.rid, buffered.seq, data));
         }
+        const live = this.host.list().find((t) => t.id === req.id);
         this.respond(client, req.rid, {
           ok: true,
           seq: buffered?.seq ?? 0,
-          running: this.host.isRunning(req.id),
+          running: !!live,
           exitCode,
+          truncated,
+          altScreen: modes?.altScreen === true,
+          cols: live?.cols,
+          rows: live?.rows,
         });
         return;
       }

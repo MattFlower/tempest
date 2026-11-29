@@ -704,7 +704,14 @@ export const api = {
     kind?: string;
   }) => rpcRequest.createTerminal(params),
 
-  attachTerminal: (params: { id: string; cols: number; rows: number }): Promise<{
+  attachTerminal: (params: {
+    id: string;
+    cols: number;
+    rows: number;
+    kind?: string;
+    workspacePath?: string;
+    cwd?: string;
+  }): Promise<{
     success: boolean;
     replayBase64?: string;
     seq?: number;
@@ -990,6 +997,8 @@ export const api = {
     keepSelectedWorkspace?: boolean,
   ) =>
     rpcSend.paneTreeChanged({ workspacePath, tree, flushNow, keepSelectedWorkspace }),
+  notifyPaneTreesRestored: (trees: Array<{ workspacePath: string; tree: any }>) =>
+    rpcSend.paneTreesRestored({ trees }),
 
   // Terminal scrollback persistence
   sendTerminalScrollbackUpdate: (

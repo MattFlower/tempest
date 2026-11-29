@@ -1,4 +1,4 @@
-import { DaemonBackend } from "./pty-daemon-client";
+import { DaemonBackend, type AdoptedTerminalState } from "./pty-daemon-client";
 import { PtyHost } from "./pty-host";
 
 // PtyManager is the app's single entry point for terminals. It resolves the
@@ -60,6 +60,43 @@ export class PtyManager {
     if (this.daemon) throw new Error("Daemon backend is already set");
     this.daemon = daemon;
     this.wireBackend(daemon);
+  }
+
+  /**
+   * Look for a daemon that is already running, without starting one, and
+   * pick up its terminals. Resolves with the ids found alive. Safe to call
+   * more than once.
+   */
+  async adoptRunningTerminals(): Promise<string[]> {
+    const daemon = this.daemon;
+    if (!daemon || !(await daemon.ensureConnected(false))) return [];
+    return daemon.runningIds();
+  }
+
+  /**
+   * Make a terminal found running at launch ready for `getBufferedOutput`.
+   * Resolves with its state the first time it is called for such a terminal,
+   * and null for every other terminal.
+   */
+  async syncAdopted(id: string): Promise<AdoptedTerminalState | null> {
+    return (await this.daemon?.syncAdopted(id)) ?? null;
+  }
+
+  /**
+   * Stop every terminal, including whatever they started, and wait for the
+   * daemon to confirm. Resolves with the number that could not be stopped.
+   */
+  async stopAll(): Promise<number> {
+    this.local.killAll();
+    const daemon = this.daemon;
+    if (!daemon?.connected) return 0;
+    return await daemon.shutdownDaemon();
+  }
+
+  /** Let go of daemon-hosted terminals without stopping them. */
+  detach(): void {
+    this.local.killAll();
+    this.daemon?.close();
   }
 
   private backendFor(id: string): PtyHost | DaemonBackend {

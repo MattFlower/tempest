@@ -33,6 +33,8 @@ export interface PaneTab {
   unseenDone?: boolean;
   /** Transient: PTY was already spawned by the Bun backend (CLI/control API); TerminalPane attaches instead of spawning. */
   prestarted?: boolean;
+  /** Transient: restored tab whose terminal survived the last quit; attach to it, and only start a new one if that fails. */
+  reattach?: boolean;
   /** Transient: lets the show_mermaid_diagram MCP handler find an existing pane to reload. */
   mermaidDiagramId?: string;
   /** Transient: lets the show_webpage MCP handler find an existing pane to reload. */
@@ -140,6 +142,9 @@ export function fromNodeState(state: PaneNodeState): PaneNode {
     const tabs: PaneTab[] = ps.tabs.flatMap((ts: any) => {
       const kind = normalizePaneTabKind(ts.kind);
       if (!kind) return [];
+      // The backend marks tabs whose terminal is still running. Those keep
+      // their terminal id so the pane attaches to the same process.
+      const live = ts.live === true && typeof ts.terminalId === "string";
 
       return [{
         id: crypto.randomUUID(),
@@ -156,15 +161,17 @@ export function fromNodeState(state: PaneNodeState): PaneNode {
         editorType: ts.editorType,
         imageFilePath: ts.imageFilePath,
         diffScope: ts.diffScope,
-        // Terminal/Claude/Shell tabs get fresh terminalIds so new PTYs are created.
+        // Terminal/Claude/Shell tabs get fresh terminalIds so new PTYs are created,
+        // unless the old terminal is still running.
         // Editor tabs only need a terminalId for terminal-based editors (not Monaco).
         terminalId:
           kind === PaneTabKind.Claude || kind === PaneTabKind.Shell ||
           kind === PaneTabKind.Pi || kind === PaneTabKind.Codex ||
           kind === PaneTabKind.Antigravity ||
           (kind === PaneTabKind.Editor && ts.editorType !== EditorType.Monaco)
-            ? crypto.randomUUID()
+            ? (live ? ts.terminalId : crypto.randomUUID())
             : undefined,
+        reattach: live || undefined,
         // Restore shell CWD and scrollback for session restore
         shellCwd: ts.shellCwd,
         scrollbackContent: ts.scrollbackContent,

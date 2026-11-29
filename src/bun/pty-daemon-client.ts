@@ -86,6 +86,19 @@ interface Mirror {
   ring: OutputRing;
   running: boolean;
   exitCode?: number;
+  /** Adopted from a running daemon; the ring has not been fetched yet. */
+  needsSync?: boolean;
+}
+
+/** What the app needs to know to repaint a terminal it found already running. */
+export interface AdoptedTerminalState {
+  /** The ring had dropped its oldest output; the replay starts mid-stream. */
+  truncated: boolean;
+  /** The program was on the alternate screen (a full-screen UI). */
+  altScreen: boolean;
+  /** Size the PTY had before the app attached. */
+  cols?: number;
+  rows?: number;
 }
 
 interface PendingRequest {
@@ -271,7 +284,7 @@ export class DaemonBackend {
     const ring = new OutputRing();
     ring.seq = terminal.seq;
     this.forgetExited(terminal.id);
-    this.mirrors.set(terminal.id, { pid: terminal.pid, ring, running: true });
+    this.mirrors.set(terminal.id, { pid: terminal.pid, ring, running: true, needsSync: true });
   }
 
   private request(req: DaemonRequest): Promise<DaemonResponse> {
@@ -389,16 +402,26 @@ export class DaemonBackend {
   }
 
   /**
-   * Replace a terminal's mirrored output with the daemon's ring. Used after
-   * adopting a terminal that was already running when we connected.
+   * Fetch the daemon's ring for a terminal that was already running when we
+   * connected, so the local mirror can serve a replay. Resolves with the
+   * terminal's state the first time, and null when there was nothing to do.
    */
-  async refreshBufferedOutput(id: string): Promise<boolean> {
-    const res = await this.request({ op: "attach", id });
+  async syncAdopted(id: string): Promise<AdoptedTerminalState | null> {
     const mirror = this.mirrors.get(id);
-    if (!res.ok || !mirror) return false;
+    if (!mirror?.needsSync) return null;
+    mirror.needsSync = false;
+    const res = await this.request({ op: "attach", id });
+    if (!res.ok) return null;
     const replay = res.replay as { seq: number; data: Uint8Array } | undefined;
-    if (replay && replay.seq >= mirror.ring.seq) mirror.ring.reset(replay.data, replay.seq);
-    return true;
+    const truncated = res.truncated === true;
+    // Live frames may have raced ahead of the snapshot; keep whichever is newer.
+    if (replay && replay.seq >= mirror.ring.seq) mirror.ring.reset(replay.data, replay.seq, truncated);
+    return {
+      truncated,
+      altScreen: res.altScreen === true,
+      cols: typeof res.cols === "number" ? res.cols : undefined,
+      rows: typeof res.rows === "number" ? res.rows : undefined,
+    };
   }
 
   write(id: string, data: string): void {

@@ -67,6 +67,8 @@ interface Client {
   authed: boolean;
   socket: { end(): void };
   helloTimer?: ReturnType<typeof setTimeout>;
+  /** Has asked for the hook journal, i.e. it is an app that shows hook events (not `tempest sessions`). */
+  wantsHooks?: boolean;
 }
 
 interface TerminalRecord {
@@ -129,7 +131,7 @@ export class PtyDaemon {
   /** The client whose MCP server the front door currently forwards to. */
   private mcpUpstreamClient: Client | null = null;
   /** Hook events in arrival order. Kept while the app is away so it can catch up. */
-  private hookJournal: Array<{ n: number; pid: number; payload: string }> = [];
+  private hookJournal: Array<{ n: number; pid: number; payload: string; attended: boolean }> = [];
   private hookCounter = 0;
   private hookJournalBytes = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -298,7 +300,11 @@ export class PtyDaemon {
       return; // Not JSON: nothing the app could use.
     }
     const n = ++this.hookCounter;
-    this.hookJournal.push({ n, pid, payload });
+    // Whether an app is there to show this event now. The daemon does not
+    // interpret it; a returning app uses it to tell news from history.
+    let attended = false;
+    for (const client of this.clients) if (client.wantsHooks) attended = true;
+    this.hookJournal.push({ n, pid, payload, attended });
     this.hookJournalBytes += payload.length;
 
     let forPid = 0;
@@ -574,12 +580,13 @@ export class PtyDaemon {
 
       case "hooks": {
         const after = typeof req.after === "number" ? req.after : 0;
+        client.wantsHooks = true;
         this.respond(client, req.rid, {
           ok: true,
           last: this.hookCounter,
           events: this.hookJournal
             .filter((e) => e.n > after)
-            .map((e) => ({ n: e.n, payload: e.payload })),
+            .map((e) => ({ n: e.n, payload: e.payload, attended: e.attended })),
         });
         return;
       }

@@ -291,18 +291,21 @@ describe("tempest-ptyd", () => {
     await sendHook(socketPath, "notification", { session_id: "s1", cwd: root });
 
     const second = backend({ onDisconnect: "keep", scriptPath: null });
-    const seen: Array<{ type: string; replayed: boolean }> = [];
-    second.onHook((payload, replayed) => seen.push({ type: JSON.parse(payload).event_type, replayed }));
+    // `attended` tells the returning app which events an app was there for.
+    const seen: Array<{ type: string; replayed: boolean; attended: boolean }> = [];
+    second.onHook((payload, replayed, attended) =>
+      seen.push({ type: JSON.parse(payload).event_type, replayed, attended }),
+    );
     await second.ensureConnected(false);
     expect(seen).toEqual([
-      { type: "user_prompt", replayed: true },
-      { type: "stop", replayed: true },
-      { type: "notification", replayed: true },
+      { type: "user_prompt", replayed: true, attended: true },
+      { type: "stop", replayed: true, attended: false },
+      { type: "notification", replayed: true, attended: false },
     ]);
 
     await sendHook(socketPath, "user_prompt", { session_id: "s1", cwd: root });
     await waitFor(() => seen.length === 4, "live hook after replay");
-    expect(seen[3]).toEqual({ type: "user_prompt", replayed: false });
+    expect(seen[3]).toEqual({ type: "user_prompt", replayed: false, attended: true });
     expect(isPidAlive(spawned.pid!)).toBeTrue();
   });
 

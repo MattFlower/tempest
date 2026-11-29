@@ -18,7 +18,7 @@ import { PtyHost } from "./pty-host";
 // sequence, recent output and exit code locally.
 
 type OutputCallback = (id: string, data: string, seq: number) => void;
-type HookCallback = (payload: string, replayed: boolean) => void;
+type HookCallback = (payload: string, replayed: boolean, attended: boolean) => void;
 type ExitCallback = (id: string, exitCode: number) => void;
 
 function prependPathDir(currentPath: string | undefined, dir: string): string {
@@ -67,8 +67,8 @@ export class PtyManager {
       }
     });
     if (backend instanceof DaemonBackend) {
-      backend.onHook((payload, replayed) => {
-        for (const cb of this.hookCallbacks) cb(payload, replayed);
+      backend.onHook((payload, replayed, attended) => {
+        for (const cb of this.hookCallbacks) cb(payload, replayed, attended);
       });
     }
   }

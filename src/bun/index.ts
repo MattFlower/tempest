@@ -153,12 +153,18 @@ try {
 // Hook events can arrive (as a replay of what happened while Tempest was
 // closed) before the workspace list they are matched against has loaded.
 // They are held here until the hook handler is installed.
-let hookSink: ((payload: string, replayed: boolean) => void) | null = null;
-const heldHookPayloads: Array<{ payload: string; replayed: boolean }> = [];
-ptyManager.onHook((payload, replayed) => {
-  if (hookSink) hookSink(payload, replayed);
-  else heldHookPayloads.push({ payload, replayed });
+let hookSink: ((payload: string, replayed: boolean, attended: boolean) => void) | null = null;
+const heldHookPayloads: Array<{ payload: string; replayed: boolean; attended: boolean }> = [];
+ptyManager.onHook((payload, replayed, attended) => {
+  if (hookSink) hookSink(payload, replayed, attended);
+  else heldHookPayloads.push({ payload, replayed, attended });
 });
+/**
+ * True while applying a replayed hook event that an earlier run of the app
+ * was connected for. Such events rebuild state but are not news: they must
+ * not mark a tab "done, unseen" or announce a prompt again.
+ */
+let applyingSeenHookHistory = false;
 let markHooksCaughtUp!: () => void;
 /** Resolves once hook events from before this launch have been applied. */
 const hooksCaughtUp = new Promise<void>((resolve) => (markHooksCaughtUp = resolve));
@@ -309,7 +315,9 @@ const attentionManager = new AttentionManager({
 });
 
 activityTracker.onEvent((event, snapshot) => {
-  attentionManager.handleActivityEvent(event, snapshot);
+  attentionManager.handleActivityEvent(event, snapshot, undefined, {
+    alreadySeen: applyingSeenHookHistory,
+  });
 });
 
 // --- Stream G: History ---
@@ -2288,7 +2296,10 @@ const rpc: any = (BrowserView.defineRPC as any)({
       markAllSeen: () => {
         attentionManager.markAllSeen();
       },
-      restoreUnseenTerminals: (msg: any) => {
+      restoreUnseenTerminals: async (msg: any) => {
+        // Hook history from sessions that kept running is applied first: it
+        // ends seen turns as idle, and the saved markers go on top of that.
+        await hooksCaughtUp;
         sessionStateRestored = true;
         if (!nativeFocusEventSeen) {
           const active = nativeAttentionBridge.isAppActive();
@@ -2710,10 +2721,12 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
   await ensureWorkspaceManagerInitialized();
   await scheduledWorkManager.start();
 
-  // `replayed` is true for events an agent fired while Tempest was closed;
-  // tempest-ptyd kept them and hands them over on reconnect. They update
-  // state exactly like live events but are not forwarded as fresh activity.
-  const handleHookEvent = (event: HookEvent, replayed: boolean): void => {
+  // `replayed` is true for events from tempest-ptyd's journal, handed over on
+  // connect. They update state exactly like live events but are not
+  // forwarded as fresh activity. The journal covers the daemon's whole life,
+  // so `attended` separates what an earlier run of the app already showed
+  // from what happened while Tempest was closed.
+  const handleHookEvent = (event: HookEvent, replayed: boolean, attended = true): void => {
       // Pi session discovery: the Tempest-owned Pi extension fires this
       // event on session_start with transcriptPath = the .jsonl session
       // file. We resolve the terminalId from Pi's PID and route the path
@@ -2756,7 +2769,12 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
         }
       }
 
-      activityTracker.handleEvent(event);
+      applyingSeenHookHistory = replayed && attended;
+      try {
+        activityTracker.handleEvent(event);
+      } finally {
+        applyingSeenHookHistory = false;
+      }
       if (!replayed) {
         try {
           win.webview.rpc.send.hookEvent(event);
@@ -2790,14 +2808,14 @@ ApplicationMenu.on("application-menu-clicked", (event: any) => {
   for (const { id, meta } of ptyManager.adoptedTerminalMeta()) {
     controlService.restoreTerminalRecord(id, meta as PersistedTerminalRecord);
   }
-  hookSink = (payload, replayed) => {
+  hookSink = (payload, replayed, attended) => {
     try {
-      handleHookEvent(normalizeHookPayload(JSON.parse(payload)), replayed);
+      handleHookEvent(normalizeHookPayload(JSON.parse(payload)), replayed, attended);
     } catch {
       // Ignore malformed messages
     }
   };
-  for (const held of heldHookPayloads.splice(0)) hookSink(held.payload, held.replayed);
+  for (const held of heldHookPayloads.splice(0)) hookSink(held.payload, held.replayed, held.attended);
   markHooksCaughtUp();
 
   // Start MCP HTTP server for preview + agent-control tools

@@ -168,7 +168,19 @@ agent; it numbers the event, keeps the last 200 per agent pid (4000 and
 process, so the client's watermark is kept per daemon identity. On connect the app replays the journal through the normal hook handler
 with `replayed = true`, which is how activity state is correct for sessions
 that worked while Tempest was closed. `getActivityState` waits for that
-replay. The app's own socket (`appSocketPath`) still serves in-process
+replay.
+
+The journal covers the daemon's whole life, so a replay is mostly history
+an earlier run of the app already showed. Each journaled event carries
+`attended`: whether an app was receiving hook events when it happened.
+`AttentionManager` applies attended history with `alreadySeen`, which
+moves its state machine but raises nothing: a finished turn ends idle and a
+permission prompt is not announced again. Unattended events are news, so a
+turn that finished while Tempest was closed becomes "done, unseen". The
+saved `unseenDone` markers are applied after the replay
+(`restoreUnseenTerminals` waits for it). Replayed events all carry the
+launch time, so the short-turn filter keeps them from posting banners.
+Anything new that consumes hook events must make the same distinction. The app's own socket (`appSocketPath`) still serves in-process
 terminals. `tempest-hook.ts` exits immediately if its socket is missing.
 
 The daemon is started at app launch (not on first terminal) so that the
@@ -219,6 +231,12 @@ completion, and the quit is issued again (`quitTempest` / `finishQuit` in
   use that updater; revisit the handler before adopting it.
 - `tempest sessions [list] | stop <id> | --all` talks to the daemons
   directly and works while the app is closed.
+
+## Building
+
+`build:daemon` must run before `electrobun build`, which copies the bundle
+into the app. `bun run dev` and `bun run build:release` do; the release
+workflow lists its build steps one by one and has its own line for it.
 
 ## Testing without touching a real Tempest
 

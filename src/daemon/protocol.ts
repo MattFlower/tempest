@@ -104,6 +104,11 @@ export type DaemonEvent =
 export interface JournaledHookEvent {
   n: number;
   payload: string;
+  /**
+   * False when no app was receiving hook events at the time, so nobody has
+   * been shown this one. Absent means unknown; treat it as true.
+   */
+  attended?: boolean;
 }
 
 export type DaemonMessage = DaemonRequestEnvelope | DaemonResponse | DaemonEvent;

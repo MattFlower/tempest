@@ -291,12 +291,22 @@ export class AttentionManager {
     if (changed) this.emitChange();
   }
 
-  /** Process a hook activity event emitted by SessionActivityTracker. */
+  /**
+   * Process a hook activity event emitted by SessionActivityTracker.
+   *
+   * `alreadySeen` marks history: an event replayed from tempest-ptyd's journal
+   * that an earlier run of the app was connected for. It moves the state
+   * machine like any other event but raises nothing new: a finished turn ends
+   * idle (the saved unseenDone markers say which ones were still unseen) and
+   * a permission prompt is not announced again.
+   */
   handleActivityEvent(
     event: HookEvent,
     snapshot: SessionActivitySnapshot,
     explicitTerminalId?: string,
+    opts?: { alreadySeen?: boolean },
   ): void {
+    const alreadySeen = opts?.alreadySeen === true;
     const terminalId = explicitTerminalId ?? this.deps.findTerminalByPid(event.pid);
     if (!terminalId) {
       // Unmapped PID (e.g., external session) — still refresh workspace roll-up via fallback CWD states.
@@ -410,9 +420,11 @@ export class AttentionManager {
       const next = makeRecord("needs_input", {
         since: alreadyNeedsInput ? existing.since : timestamp,
         turnStartedAt: existing?.turnStartedAt ?? timestamp,
+        ...(alreadySeen ? { notifiedState: "needs_input" as const } : {}),
       });
       this.records.set(terminalId, next);
       if (
+        !alreadySeen &&
         !this.isLookingAtTerminal(terminalId) &&
         next.notifiedState !== "needs_input" &&
         this.pendingTimers.get(terminalId)?.kind !== "needs_input"
@@ -489,7 +501,7 @@ export class AttentionManager {
       const turnDurationMs =
         turnStartedAt !== undefined ? Math.max(0, timestamp - turnStartedAt) : Infinity;
 
-      if (this.isLookingAtTerminal(terminalId)) {
+      if (alreadySeen || this.isLookingAtTerminal(terminalId)) {
         this.clearDeliveredNotification(terminalId);
         this.records.set(
           terminalId,

@@ -139,7 +139,12 @@ export interface DaemonBackendOptions {
   idleExitMs?: number;
 }
 
-export type HookCallback = (payload: string, replayed: boolean) => void;
+/**
+ * `replayed`: the event comes from the daemon's journal, not live.
+ * `attended`: an app was connected when it happened, so it has been shown
+ * before. Live events are attended by definition.
+ */
+export type HookCallback = (payload: string, replayed: boolean, attended: boolean) => void;
 
 interface Mirror {
   pid: number;
@@ -458,7 +463,7 @@ export class DaemonBackend {
     this.lastHookEvent = event.n;
     for (const cb of this.hookCallbacks) {
       try {
-        cb(event.payload, replayed);
+        cb(event.payload, replayed, replayed ? event.attended !== false : true);
       } catch (err) {
         console.warn("[pty-daemon] hook callback failed:", err);
       }

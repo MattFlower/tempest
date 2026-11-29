@@ -14,6 +14,7 @@ describe("paths", () => {
       paths.BOOKMARKS_DIR,
       paths.SESSION_STATE_FILE,
       paths.CCUSAGE_STATE_FILE,
+      paths.SUBSCRIPTION_USAGE_FILE,
       paths.HISTORY_CACHE_FILE,
       paths.HOOK_SOCKET,
       paths.PR_CHANNEL_SOCKET,

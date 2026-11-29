@@ -19,6 +19,7 @@ import {
   workspaceDisplayName,
   type AgentUsageRow,
 } from "./usage-format";
+import { FOOTER_POPOVER_OPEN_EVENT } from "./subscription-helpers";
 
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 const HOVER_CLOSE_DELAY_MS = 120;
@@ -400,7 +401,7 @@ function UsagePopover({
  * "stale/updated" timestamp on the left and TODAY/PROJECT pills on the right.
  * Hovering or focusing either pill shows a detailed cache & token utilization popup.
  */
-export function UsageItem() {
+export function UsageItem({ beforePills }: { beforePills?: React.ReactNode } = {}) {
   const [usage, setUsage] = useState<UsageResponse | null>(null);
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
   const [, setTick] = useState(0); // force re-render for relative time
@@ -459,6 +460,9 @@ export function UsageItem() {
     (pill: "today" | "project") => {
       cancelClose();
       setActivePill(pill);
+      window.dispatchEvent(
+        new CustomEvent(FOOTER_POPOVER_OPEN_EVENT, { detail: { source: "usage" } }),
+      );
     },
     [cancelClose],
   );
@@ -482,17 +486,23 @@ export function UsageItem() {
     };
   }, []);
 
-  // Dismiss popup on window blur or Escape
+  // Dismiss popup on window blur, Escape, or another footer popover opening
   useEffect(() => {
     if (!activePill) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") closeImmediately();
     };
+    const onOtherPopoverOpen = (e: Event) => {
+      const detail = (e as CustomEvent<{ source?: string }>).detail;
+      if (detail?.source !== "usage") closeImmediately();
+    };
     window.addEventListener("blur", closeImmediately);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener(FOOTER_POPOVER_OPEN_EVENT, onOtherPopoverOpen);
     return () => {
       window.removeEventListener("blur", closeImmediately);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener(FOOTER_POPOVER_OPEN_EVENT, onOtherPopoverOpen);
     };
   }, [activePill, closeImmediately]);
 
@@ -529,6 +539,8 @@ export function UsageItem() {
       </div>
 
       <div className="flex-1" />
+
+      {beforePills}
 
       {/* TODAY pill */}
       {usage?.dailyTotals && (

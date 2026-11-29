@@ -59,6 +59,7 @@ export function SettingsDialog() {
   // General tab state
   const [editor, setEditor] = useState<"nvim" | "monaco">("nvim");
   const [vimMode, setVimMode] = useState(false);
+  const [subscriptionQuotasDisabled, setSubscriptionQuotasDisabled] = useState(false);
   const [defaultPaneKind, setDefaultPaneKind] = useState<DefaultWorkspacePaneKind>(
     DEFAULT_WORKSPACE_PANE_KIND,
   );
@@ -121,6 +122,7 @@ export function SettingsDialog() {
       setShowMermaidDiagram(cfg.mcpTools?.showMermaidDiagram !== false);
       setShowMarkdown(cfg.mcpTools?.showMarkdown !== false);
       setLspDisabled(cfg.lspDisabled ?? false);
+      setSubscriptionQuotasDisabled(cfg.subscriptionQuotasDisabled ?? false);
       setPerfLoggingEnabled(cfg.performanceLogging?.enabled ?? false);
       setPerfSlowTaskThresholdMs(
         cfg.performanceLogging?.slowTaskThresholdMs ??
@@ -172,6 +174,7 @@ export function SettingsDialog() {
       httpAllowTerminalWrite,
       mcpTools: { showWebpage, showMermaidDiagram, showMarkdown },
       lspDisabled,
+      subscriptionQuotasDisabled,
       performanceLogging: {
         enabled: perfLoggingEnabled,
         slowTaskThresholdMs: perfSlowTaskThresholdMs,
@@ -267,6 +270,7 @@ export function SettingsDialog() {
       (config.mcpTools?.showMermaidDiagram !== false) !== showMermaidDiagram ||
       (config.mcpTools?.showMarkdown !== false) !== showMarkdown ||
       (config.lspDisabled ?? false) !== lspDisabled ||
+      (config.subscriptionQuotasDisabled ?? false) !== subscriptionQuotasDisabled ||
       (config.performanceLogging?.enabled ?? false) !== perfLoggingEnabled ||
       (config.performanceLogging?.slowTaskThresholdMs ?? DEFAULT_PERF_LOGGING.slowTaskThresholdMs) !== perfSlowTaskThresholdMs ||
       (config.performanceLogging?.eventLoopLagThresholdMs ?? DEFAULT_PERF_LOGGING.eventLoopLagThresholdMs) !== perfEventLoopLagThresholdMs ||
@@ -412,6 +416,8 @@ export function SettingsDialog() {
                 setDefaultPaneKind={setDefaultPaneKind}
                 vimMode={vimMode}
                 setVimMode={setVimMode}
+                subscriptionQuotasDisabled={subscriptionQuotasDisabled}
+                setSubscriptionQuotasDisabled={setSubscriptionQuotasDisabled}
               />
             )}
             {activeTab === "appearance" && (
@@ -552,6 +558,8 @@ function GeneralTab({
   setDefaultPaneKind,
   vimMode,
   setVimMode,
+  subscriptionQuotasDisabled,
+  setSubscriptionQuotasDisabled,
 }: {
   editor: "nvim" | "monaco";
   setEditor: (v: "nvim" | "monaco") => void;
@@ -559,6 +567,8 @@ function GeneralTab({
   setDefaultPaneKind: (v: DefaultWorkspacePaneKind) => void;
   vimMode: boolean;
   setVimMode: (v: boolean) => void;
+  subscriptionQuotasDisabled: boolean;
+  setSubscriptionQuotasDisabled: (v: boolean) => void;
 }) {
   return (
     <>
@@ -666,6 +676,25 @@ function GeneralTab({
           </p>
         </div>
         <ToggleSwitch value={vimMode} onChange={setVimMode} />
+      </div>
+
+      {/* Subscription Quotas */}
+      <div className="flex items-center justify-between gap-3 py-1">
+        <div className="flex flex-col gap-0.5">
+          <label
+            className="text-[11px] font-semibold"
+            style={{ color: "var(--ctp-subtext0)" }}
+          >
+            Subscription Quotas
+          </label>
+          <p className="text-[11px]" style={{ color: "var(--ctp-overlay0)" }}>
+            Poll Claude, Codex, and Antigravity every 5 minutes and show quota usage in the footer.
+          </p>
+        </div>
+        <ToggleSwitch
+          value={!subscriptionQuotasDisabled}
+          onChange={(enabled) => setSubscriptionQuotasDisabled(!enabled)}
+        />
       </div>
     </>
   );

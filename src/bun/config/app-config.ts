@@ -210,6 +210,9 @@ export function normalizeConfig(raw: unknown): AppConfig {
   if (kb) normalized.keybindings = kb;
 
   if (typeof raw.lspDisabled === "boolean") normalized.lspDisabled = raw.lspDisabled;
+  if (typeof raw.subscriptionQuotasDisabled === "boolean") {
+    normalized.subscriptionQuotasDisabled = raw.subscriptionQuotasDisabled;
+  }
 
   const formatting = normalizeFormatting(raw.formatting);
   if (formatting) normalized.formatting = formatting;

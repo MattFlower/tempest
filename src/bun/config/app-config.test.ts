@@ -171,3 +171,17 @@ describe("normalizeRepoPaths", () => {
     ]);
   });
 });
+
+describe("normalizeConfig — subscription quotas", () => {
+  it("preserves boolean subscriptionQuotasDisabled and ignores non-boolean values", () => {
+    expect(normalizeConfig({ subscriptionQuotasDisabled: true }).subscriptionQuotasDisabled).toBe(
+      true,
+    );
+    expect(normalizeConfig({ subscriptionQuotasDisabled: false }).subscriptionQuotasDisabled).toBe(
+      false,
+    );
+    expect(
+      normalizeConfig({ subscriptionQuotasDisabled: "yes" }).subscriptionQuotasDisabled,
+    ).toBeUndefined();
+  });
+});

@@ -1,10 +1,12 @@
 import { UsageItem } from "../usage/UsageItem";
+import { SubscriptionItem } from "../usage/SubscriptionItem";
 import { LspItem } from "../editor/lsp/LspItem";
 
 /**
  * Application footer — a horizontal status bar at the bottom of the main view.
- * Hosts multiple status items (LSP, token usage). New items go inside the same
- * flex row so they share the footer's vertical rhythm and divider styling.
+ * Hosts multiple status items (LSP, token usage, subscription quotas). New items
+ * go inside the same flex row so they share the footer's vertical rhythm and
+ * divider styling.
  */
 export function Footer() {
   return (
@@ -16,7 +18,7 @@ export function Footer() {
       }}
     >
       <LspItem />
-      <UsageItem />
+      <UsageItem beforePills={<SubscriptionItem />} />
     </div>
   );
 }

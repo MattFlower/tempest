@@ -1,20 +1,29 @@
-import { statSync } from "node:fs";
+import {
+  DaemonBackend,
+  discoverOtherDaemonBuilds,
+  pruneDeadDaemonFiles,
+  type AdoptedTerminalState,
+  type DaemonBackendOptions,
+} from "./pty-daemon-client";
+import { PtyHost } from "./pty-host";
 
-interface PtyInstance {
-  id: string;
-  proc: ReturnType<typeof Bun.spawn>;
-}
-
-interface OutputRingBuffer {
-  chunks: Uint8Array[];
-  totalBytes: number;
-  seq: number;
-}
-
-const MAX_RING_BUFFER_BYTES = 512 * 1024;
-const MAX_EXITED_RING_BUFFERS = 32;
+// PtyManager is the app's single entry point for terminals. It resolves the
+// child environment, then routes each terminal to one of two backends:
+//
+//   - the tempest-ptyd daemon (DaemonBackend), when one is configured and
+//     reachable, so the terminal can outlive the app;
+//   - an in-process PtyHost otherwise, which behaves as Tempest always has.
+//
+// Everything except `create` is synchronous: the daemon backend mirrors pid,
+// sequence, recent output and exit code locally.
 
 type OutputCallback = (id: string, data: string, seq: number) => void;
+type HookCallback = (
+  payload: string,
+  replayed: boolean,
+  attended: boolean,
+  historyLost: boolean,
+) => void;
 type ExitCallback = (id: string, exitCode: number) => void;
 
 function prependPathDir(currentPath: string | undefined, dir: string): string {
@@ -27,28 +36,223 @@ function prependPathDir(currentPath: string | undefined, dir: string): string {
 }
 
 export class PtyManager {
-  private terminals = new Map<string, PtyInstance>();
+  private readonly local = new PtyHost();
+  /** Daemon of this app's own build: the only one new terminals go to. */
+  private daemon: DaemonBackend | null = null;
+  private daemonOptions: DaemonBackendOptions | null = null;
+  /**
+   * Daemons started by earlier builds of the app that still hold terminals.
+   * Attach-only: they drain and exit when their last terminal does.
+   */
+  private olderDaemons: DaemonBackend[] = [];
   private outputCallbacks: OutputCallback[] = [];
   private exitCallbacks: ExitCallback[] = [];
-
-  // Microtask-based coalescing: batch all synchronous PTY output within
-  // a single event loop tick (~0ms added latency).
-  private outputBuffers = new Map<string, Uint8Array[]>();
-  private pendingFlush = new Set<string>();
-
-  // Sequence counter per terminal for ordered delivery
-  private seqCounters = new Map<string, number>();
-  // Terminals that have been asked to terminate but haven't emitted onExit yet.
-  private terminating = new Set<string>();
-
-  // Bounded raw output ring buffer per terminal so backend-started PTYs can
-  // replay early bytes on webview attach and serve fallback reads.
-  private ringBuffers = new Map<string, OutputRingBuffer>();
-  private exitedCodes = new Map<string, number>();
-  private exitedBufferOrder: string[] = [];
+  private hookCallbacks: HookCallback[] = [];
+  private mcpUpstream: { port: number; token: string } | null = null;
+  /** Ids with a create in flight, so a concurrent create for the same id is refused. */
+  private creating = new Set<string>();
 
   private extraPathDir: string | null = null;
   private defaultEnvProvider: (() => Record<string, string>) | null = null;
+
+  constructor() {
+    this.wireBackend(this.local);
+  }
+
+  private wireBackend(backend: PtyHost | DaemonBackend): void {
+    backend.onOutput((id, data, seq) => {
+      const b64 = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64");
+      for (const cb of this.outputCallbacks) {
+        cb(id, b64, seq);
+      }
+    });
+    backend.onExit((id, exitCode) => {
+      for (const cb of this.exitCallbacks) {
+        cb(id, exitCode);
+      }
+    });
+    if (backend instanceof DaemonBackend) {
+      backend.onHook((payload, replayed, attended, historyLost) => {
+        for (const cb of this.hookCallbacks) cb(payload, replayed, attended, historyLost);
+      });
+    }
+  }
+
+  /**
+   * Hook events agents sent to a daemon's hook socket, as raw JSON text.
+   * `replayed` marks events from before this app connected.
+   */
+  onHook(cb: HookCallback) {
+    this.hookCallbacks.push(cb);
+  }
+
+  /**
+   * Hook socket to give agents about to be started, or null when terminals
+   * are not daemon-hosted and the app's own socket should be used.
+   */
+  daemonHookSocketPath(): string | null {
+    const daemon = this.daemon;
+    return daemon?.connected && !daemon.isIncompatible ? daemon.hookSocketPath : null;
+  }
+
+  /**
+   * Attach app-owned metadata to a terminal so it survives an app restart.
+   * A no-op for in-process terminals, which do not.
+   */
+  setTerminalMeta(id: string, meta: unknown): void {
+    this.allDaemons().find((d) => d.owns(id))?.setMeta(id, meta);
+  }
+
+  /**
+   * Record an app-side event in the hook journal of the daemon hosting this
+   * terminal, so a later launch replays it in order with the agent's hooks.
+   * A no-op for in-process terminals, which do not outlive the app.
+   */
+  noteHookEvent(id: string, payload: object): void {
+    this.allDaemons()
+      .find((d) => d.owns(id) && !d.isIncompatible)
+      ?.noteHook(JSON.stringify(payload));
+  }
+
+  /** The app has applied the replayed hook history (see `DaemonBackend.confirmHooksSeen`). */
+  confirmHooksSeen(): void {
+    for (const daemon of this.allDaemons()) {
+      if (!daemon.isIncompatible) daemon.confirmHooksSeen();
+    }
+  }
+
+  /** Terminals running in this process, which stop when the app does. */
+  localTerminals(): Array<{ id: string; pid: number }> {
+    return this.local.list().map(({ id, pid }) => ({ id, pid }));
+  }
+
+  /** Every terminal a daemon is currently hosting for this app. */
+  daemonTerminals(): Array<{ id: string; pid: number; build: string; startedAt: number }> {
+    return this.allDaemons().flatMap((d) =>
+      d.runningIds().map((id) => ({
+        id,
+        pid: d.getPid(id)!,
+        build: d.build,
+        startedAt: d.getStartedAt(id) ?? Date.now(),
+      })),
+    );
+  }
+
+  /** Metadata stored with terminals that were found running at launch. */
+  adoptedTerminalMeta(): Array<{ id: string; meta: unknown }> {
+    return this.allDaemons().flatMap((d) => d.adoptedTerminalMeta());
+  }
+
+  /**
+   * MCP port and master secret to give agents about to be started, or null
+   * when the app's own MCP server should be used directly.
+   */
+  daemonMcpEndpoint(): { port: number; secret: string } | null {
+    return this.daemon?.mcpEndpoint ?? null;
+  }
+
+  /**
+   * Tell every daemon where the app's MCP server is. Each daemon's front
+   * door forwards to it, so agents from any generation reach this app.
+   */
+  setMcpUpstream(port: number, token: string): void {
+    this.mcpUpstream = { port, token };
+    for (const daemon of this.allDaemons()) daemon.setMcpUpstream(port, token);
+  }
+
+  /** Start (or connect to) this build's daemon. False means terminals will run in-process. */
+  async startDaemon(): Promise<boolean> {
+    return (await this.daemon?.ensureConnected(true)) ?? false;
+  }
+
+  /**
+   * Route new terminals through a tempest-ptyd daemon. Terminals fall back
+   * to the in-process host whenever the daemon cannot be reached.
+   */
+  setDaemonBackend(daemon: DaemonBackend, options?: DaemonBackendOptions): void {
+    if (this.daemon) throw new Error("Daemon backend is already set");
+    this.daemon = daemon;
+    this.daemonOptions = options ?? null;
+    this.wireBackend(daemon);
+  }
+
+  private allDaemons(): DaemonBackend[] {
+    return this.daemon ? [this.daemon, ...this.olderDaemons] : this.olderDaemons;
+  }
+
+  /**
+   * Look for a daemon that is already running, without starting one, and
+   * pick up its terminals. Resolves with the ids found alive. Safe to call
+   * more than once.
+   */
+  async adoptRunningTerminals(): Promise<string[]> {
+    const daemon = this.daemon;
+    if (!daemon) return [];
+    await daemon.ensureConnected(false);
+
+    // Daemons left by earlier builds of the app keep their terminals until
+    // those exit. Connect to each so its terminals reattach like any other.
+    const options = this.daemonOptions;
+    if (options && this.olderDaemons.length === 0) {
+      for (const build of discoverOtherDaemonBuilds(options.dir, options.build)) {
+        const older = new DaemonBackend({ ...options, build, scriptPath: null });
+        // Wired before connecting: the hook journal is replayed during connect.
+        this.wireBackend(older);
+        if (!(await older.ensureConnected(false))) {
+          pruneDeadDaemonFiles(options.dir, build);
+          continue;
+        }
+        this.olderDaemons.push(older);
+        if (this.mcpUpstream) older.setMcpUpstream(this.mcpUpstream.port, this.mcpUpstream.token);
+        console.log(`[pty] Attached to daemon from an earlier build (${build})`);
+      }
+    }
+    return this.allDaemons().flatMap((d) => d.runningIds());
+  }
+
+  /**
+   * Terminals held by daemons whose protocol this app no longer speaks.
+   * They keep running and can be stopped, but not attached.
+   */
+  incompatibleTerminals(): Array<{ build: string; id: string; pid: number; meta?: unknown }> {
+    return this.allDaemons().flatMap((d) =>
+      d.incompatibleTerminals().map((t) => ({ build: d.build, id: t.id, pid: t.pid, meta: t.meta })),
+    );
+  }
+
+  /**
+   * Make a terminal found running at launch ready for `getBufferedOutput`.
+   * Resolves with its state the first time it is called for such a terminal,
+   * and null for every other terminal.
+   */
+  async syncAdopted(id: string): Promise<AdoptedTerminalState | null> {
+    const daemon = this.allDaemons().find((d) => d.owns(id));
+    return (await daemon?.syncAdopted(id)) ?? null;
+  }
+
+  /**
+   * Stop every terminal, including whatever they started, and wait for the
+   * daemon to confirm. Resolves with the number that could not be stopped.
+   */
+  async stopAll(): Promise<number> {
+    this.local.killAll();
+    const results = await Promise.all(
+      this.allDaemons()
+        .filter((daemon) => daemon.connected)
+        .map((daemon) => daemon.shutdownDaemon()),
+    );
+    return results.reduce((sum, left) => sum + (left < 0 ? 1 : left), 0);
+  }
+
+  /** Let go of daemon-hosted terminals without stopping them. */
+  detach(): void {
+    this.local.killAll();
+    for (const daemon of this.allDaemons()) daemon.close();
+  }
+
+  private backendFor(id: string): PtyHost | DaemonBackend {
+    return this.allDaemons().find((d) => d.owns(id)) ?? this.local;
+  }
 
   setExtraPathDir(dir: string | null): void {
     this.extraPathDir = dir;
@@ -66,264 +270,141 @@ export class PtyManager {
     this.exitCallbacks.push(cb);
   }
 
-  private appendRingBuffer(id: string, data: Uint8Array, seq: number): void {
-    let ring = this.ringBuffers.get(id);
-    if (!ring) {
-      ring = { chunks: [], totalBytes: 0, seq };
-      this.ringBuffers.set(id, ring);
-    }
-    ring.chunks.push(data);
-    ring.totalBytes += data.byteLength;
-    ring.seq = seq;
-
-    while (ring.totalBytes > MAX_RING_BUFFER_BYTES && ring.chunks.length > 1) {
-      const removed = ring.chunks.shift()!;
-      ring.totalBytes -= removed.byteLength;
-    }
-    if (ring.totalBytes > MAX_RING_BUFFER_BYTES && ring.chunks.length === 1) {
-      const only = ring.chunks[0]!;
-      ring.chunks[0] = only.slice(only.byteLength - MAX_RING_BUFFER_BYTES);
-      ring.totalBytes = ring.chunks[0]!.byteLength;
-    }
-  }
-
   /** Return the exit code of a recently exited terminal (if still retained). */
   getExitCode(id: string): number | undefined {
-    return this.exitedCodes.get(id);
+    return this.backendFor(id).getExitCode(id);
   }
 
   /** Return all buffered raw PTY bytes + the latest sequence number for a terminal. */
   getBufferedOutput(id: string): { data: Uint8Array; seq: number } | null {
-    // Flush any queued microtask output first so replay + seq are exact.
-    if (this.pendingFlush.has(id)) {
-      this.flushOutput(id);
-    }
-    const ring = this.ringBuffers.get(id);
-    if (!ring) {
-      if (this.terminals.has(id)) {
-        return { data: new Uint8Array(0), seq: this.seqCounters.get(id) ?? 0 };
-      }
-      return null;
-    }
-    const merged = new Uint8Array(ring.totalBytes);
-    let offset = 0;
-    for (const chunk of ring.chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return { data: merged, seq: ring.seq };
+    return this.backendFor(id).getBufferedOutput(id);
   }
 
-  private emitOutput(id: string, data: Uint8Array | string) {
-    const chunk =
-      typeof data === "string" ? new TextEncoder().encode(data) : data;
-    const existing = this.outputBuffers.get(id) || [];
-    existing.push(chunk);
-    this.outputBuffers.set(id, existing);
-
-    if (!this.pendingFlush.has(id)) {
-      this.pendingFlush.add(id);
-      queueMicrotask(() => {
-        this.flushOutput(id);
-      });
+  private buildEnv(extra?: Record<string, string | undefined>): Record<string, string> {
+    const defaultEnv = this.defaultEnvProvider ? this.defaultEnvProvider() : {};
+    const mergedEnv: Record<string, string | undefined> = {
+      ...process.env,
+      TERM: "xterm-256color",
+      COLORTERM: "truecolor",
+      TERM_PROGRAM: "tempest",
+      TERM_PROGRAM_VERSION: "0.25.0",
+      // Clear terminal-specific env vars so shells and CLI tools don't
+      // activate integrations for features xterm.js doesn't support.
+      // These cause OSC/DCS sequences that leak as stray characters.
+      GHOSTTY_RESOURCES_DIR: "",
+      GHOSTTY_SHELL_INTEGRATION_NO_SUDO: "",
+      GHOSTTY_BIN_DIR: "",
+      ITERM_SESSION_ID: "",
+      ITERM_PROFILE: "",
+      TERM_SESSION_ID: "",
+      LC_TERMINAL: "",
+      LC_TERMINAL_VERSION: "",
+      VTE_VERSION: "",
+      WT_SESSION: "",
+      WT_PROFILE_ID: "",
+      KONSOLE_DBUS_SESSION: "",
+      KONSOLE_VERSION: "",
+      ...defaultEnv,
+      ...extra,
+    };
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(mergedEnv)) {
+      if (v !== undefined) env[k] = v;
     }
+    if (this.extraPathDir) {
+      env.PATH = prependPathDir(env.PATH, this.extraPathDir);
+    }
+    return env;
   }
 
-  private flushOutput(id: string) {
-    this.pendingFlush.delete(id);
-    const chunks = this.outputBuffers.get(id);
-    if (chunks && chunks.length > 0) {
-      this.outputBuffers.delete(id);
-
-      const totalLen = chunks.reduce((sum, c) => sum + c.byteLength, 0);
-      const merged = new Uint8Array(totalLen);
-      let offset = 0;
-      for (const c of chunks) {
-        merged.set(c, offset);
-        offset += c.byteLength;
-      }
-
-      const b64 = Buffer.from(merged).toString("base64");
-
-      const seq = (this.seqCounters.get(id) ?? 0) + 1;
-      this.seqCounters.set(id, seq);
-      this.appendRingBuffer(id, merged, seq);
-
-      for (const cb of this.outputCallbacks) {
-        cb(id, b64, seq);
-      }
-    }
-  }
-
-  create(params: {
+  async create(params: {
     id: string;
     command: string[];
     cwd: string;
     env?: Record<string, string | undefined>;
     cols: number;
     rows: number;
-  }): { success: boolean; error?: string } {
-    if (this.terminating.has(params.id)) {
-      return { success: false, error: `Terminal ${params.id} is shutting down` };
-    }
-    if (this.terminals.has(params.id)) {
-      return { success: false, error: `Terminal ${params.id} already exists` };
+  }): Promise<{ success: boolean; error?: string }> {
+    const id = params.id;
+    if (this.creating.has(id) || this.allDaemons().some((d) => d.isRunning(id))) {
+      return { success: false, error: `Terminal ${id} already exists` };
     }
 
+    // The environment is resolved here, in the app, for both backends, so a
+    // daemon-hosted terminal gets exactly what an in-process one would.
+    const spawnParams = {
+      id,
+      command: params.command,
+      cwd: params.cwd,
+      env: this.buildEnv(params.env),
+      cols: params.cols,
+      rows: params.rows,
+    };
+
+    this.creating.add(id);
     try {
-      try {
-        const stat = statSync(params.cwd);
-        if (!stat.isDirectory()) {
-          return { success: false, error: `cwd is not a directory: ${params.cwd}` };
+      const daemon = this.daemon;
+      // An id the in-process host still holds (running or shutting down) is
+      // left to it, so its own error is reported.
+      if (daemon && !this.local.isRunning(id) && (await daemon.ensureConnected(true))) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const res = await daemon.spawn(spawnParams);
+          if (res.success || !res.transport) {
+            return { success: res.success, error: res.error };
+          }
+          if (res.sent) {
+            // The daemon may have started it before the connection failed;
+            // starting it again here would run the command twice.
+            const recovered = await daemon.recoverSpawn(id);
+            if (recovered) return { success: true };
+          }
+          console.warn(`[pty] Daemon spawn of "${id}" failed (${res.error})`);
+          if (!(await daemon.ensureConnected(false))) break;
         }
-      } catch {
-        return { success: false, error: `cwd does not exist: ${params.cwd}` };
+        console.warn(`[pty] Daemon unavailable; starting "${id}" in-process`);
       }
-      const id = params.id;
-      this.seqCounters.set(id, 0);
-      this.ringBuffers.delete(id);
-      this.exitedCodes.delete(id);
-      this.exitedBufferOrder = this.exitedBufferOrder.filter((x) => x !== id);
-
-      const defaultEnv = this.defaultEnvProvider ? this.defaultEnvProvider() : {};
-      const mergedEnv: Record<string, string | undefined> = {
-        ...process.env,
-        TERM: "xterm-256color",
-        COLORTERM: "truecolor",
-        TERM_PROGRAM: "tempest",
-        TERM_PROGRAM_VERSION: "0.25.0",
-        // Clear terminal-specific env vars so shells and CLI tools don't
-        // activate integrations for features xterm.js doesn't support.
-        // These cause OSC/DCS sequences that leak as stray characters.
-        GHOSTTY_RESOURCES_DIR: "",
-        GHOSTTY_SHELL_INTEGRATION_NO_SUDO: "",
-        GHOSTTY_BIN_DIR: "",
-        ITERM_SESSION_ID: "",
-        ITERM_PROFILE: "",
-        TERM_SESSION_ID: "",
-        LC_TERMINAL: "",
-        LC_TERMINAL_VERSION: "",
-        VTE_VERSION: "",
-        WT_SESSION: "",
-        WT_PROFILE_ID: "",
-        KONSOLE_DBUS_SESSION: "",
-        KONSOLE_VERSION: "",
-        ...defaultEnv,
-        ...params.env,
-      };
-      for (const [k, v] of Object.entries(mergedEnv)) {
-        if (v === undefined) delete mergedEnv[k];
-      }
-      if (this.extraPathDir) {
-        mergedEnv.PATH = prependPathDir(mergedEnv.PATH, this.extraPathDir);
-      }
-
-      // `let` + `!` so the onExit closure can reference proc for identity checks.
-      let proc!: ReturnType<typeof Bun.spawn>;
-      proc = Bun.spawn(params.command, {
-        cwd: params.cwd,
-        env: mergedEnv,
-        terminal: {
-          cols: params.cols,
-          rows: params.rows,
-          data: (_terminal: any, data: any) => {
-            if (typeof data === "string") {
-              this.emitOutput(id, data);
-            } else {
-              this.emitOutput(id, new Uint8Array(data));
-            }
-          },
-        },
-        onExit: (_proc: any, exitCode: number | null) => {
-          // Ignore stale exits from an older process that previously used this id.
-          const current = this.terminals.get(id);
-          if (!current || current.proc !== proc) return;
-
-          const resolvedCode = exitCode ?? -1;
-          this.flushOutput(id);
-          this.terminals.delete(id);
-          this.seqCounters.delete(id);
-          this.outputBuffers.delete(id);
-          this.pendingFlush.delete(id);
-          this.terminating.delete(id);
-          // Retain the exited ring buffer and exit code briefly (capped LRU) so
-          // callers and prestarted tabs that attach after a fast exit can still
-          // inspect final output and exit status.
-          this.exitedCodes.set(id, resolvedCode);
-          this.exitedBufferOrder = this.exitedBufferOrder.filter((x) => x !== id);
-          this.exitedBufferOrder.push(id);
-          while (this.exitedBufferOrder.length > MAX_EXITED_RING_BUFFERS) {
-            const oldest = this.exitedBufferOrder.shift();
-            if (oldest && !this.terminals.has(oldest)) {
-              this.ringBuffers.delete(oldest);
-              this.exitedCodes.delete(oldest);
-            }
-          }
-          for (const cb of this.exitCallbacks) {
-            cb(id, resolvedCode);
-          }
-        },
-      });
-
-      this.terminals.set(id, { id, proc });
-      console.log(
-        `[pty] Created terminal "${id}": ${params.command.join(" ")} (${params.cols}x${params.rows})`,
-      );
-      return { success: true };
-    } catch (e) {
-      this.seqCounters.delete(params.id);
-      console.error(`[pty] Failed to create terminal "${params.id}":`, e);
-      return { success: false, error: String(e) };
+      const res = this.local.spawn(spawnParams);
+      return { success: res.success, error: res.error };
+    } finally {
+      this.creating.delete(id);
     }
   }
 
   write(id: string, data: string) {
-    const terminal = this.terminals.get(id);
-    if (terminal?.proc.terminal) {
-      terminal.proc.terminal.write(data);
-    }
+    this.backendFor(id).write(id, data);
   }
 
   resize(id: string, cols: number, rows: number) {
-    const terminal = this.terminals.get(id);
-    if (terminal?.proc.terminal) {
-      terminal.proc.terminal.resize(cols, rows);
-    }
+    this.backendFor(id).resize(id, cols, rows);
   }
 
   kill(id: string) {
-    const terminal = this.terminals.get(id);
-    if (!terminal) return;
-    if (this.terminating.has(id)) return;
-
-    console.log(`[pty] Killing terminal "${id}"`);
-    this.terminating.add(id);
-    this.flushOutput(id);
-    terminal.proc.terminal?.close();
-    terminal.proc.kill();
+    this.backendFor(id).kill(id);
   }
 
   /** Get the PID of the process running in a terminal. */
   getPid(id: string): number | undefined {
-    return this.terminals.get(id)?.proc.pid;
+    return this.backendFor(id).getPid(id);
   }
 
   /** Whether a terminal with this id is currently alive. */
   isRunning(id: string): boolean {
-    return this.terminals.has(id);
+    return this.local.isRunning(id) || this.allDaemons().some((d) => d.isRunning(id));
   }
 
   /** Find the terminal ID that owns a given PID (reverse lookup). */
   findTerminalByPid(pid: number): string | undefined {
-    for (const [id, instance] of this.terminals) {
-      if (instance.proc.pid === pid) return id;
+    const local = this.local.findTerminalByPid(pid);
+    if (local) return local;
+    for (const daemon of this.allDaemons()) {
+      const id = daemon.findTerminalByPid(pid);
+      if (id) return id;
     }
     return undefined;
   }
 
   killAll() {
-    for (const id of this.terminals.keys()) {
-      this.kill(id);
-    }
+    this.local.killAll();
+    for (const daemon of this.allDaemons()) daemon.killAll();
   }
 }

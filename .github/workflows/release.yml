@@ -41,6 +41,7 @@ jobs:
         run: |
           bun run build:css
           bun run build:cli
+          bun run build:daemon
           bun run build:native
           codesign --force --options runtime --timestamp --sign "$ELECTROBUN_DEVELOPER_ID" src/bun/native/dist/libtempest-macos-attention.dylib
           codesign --verify --strict --verbose=2 src/bun/native/dist/libtempest-macos-attention.dylib

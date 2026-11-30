@@ -85,17 +85,28 @@ export function App() {
   // Restore session state on startup
   useEffect(() => {
     api.loadSessionState().then((state: any) => {
-      if (!state) return;
+      if (!state) {
+        // Nothing saved, but the backend still waits for this before giving
+        // tabs to sessions that are running without one.
+        api.notifyPaneTreesRestored([]);
+        return;
+      }
       const store = useStore.getState();
 
       // Restore pane trees for each workspace
+      const restored: Array<{ workspacePath: string; tree: any }> = [];
       for (const [wsPath, wsPaneState] of Object.entries(state.workspaces)) {
         const ws = wsPaneState as any;
         if (ws.paneTree) {
           const tree = fromNodeState(ws.paneTree);
           store.setPaneTree(wsPath, tree);
+          restored.push({ workspacePath: wsPath, tree: toNodeState(tree) });
         }
       }
+      // Tell the backend which terminal ids the restored tabs now use, so a
+      // quit or crash before the next layout change still saves ids that
+      // match the running terminals.
+      api.notifyPaneTreesRestored(restored);
 
       // Restore selected workspace
       if (state.selectedWorkspacePath) {

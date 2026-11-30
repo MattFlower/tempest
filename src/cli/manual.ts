@@ -131,6 +131,9 @@ Usage:
   tempest agent wait <id> [--timeout <sec>] [--for <any|idle|needs-input|exit|message>] [--json]
   tempest agent whoami [--json]
 
+  tempest sessions [list] [--json]       Terminals and agents running in the background
+  tempest sessions stop <id> | --all     Stop one, or all of them (works while Tempest is closed)
+
   tempest --skill | manual    Print the concise agent-readable manual
   tempest --help  | help      Show this usage summary
 

@@ -1,6 +1,6 @@
 import { chmod, mkdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { TEMPEST_DIR } from "../config/paths";
+import { HOOK_SOCKET, TEMPEST_DIR } from "../config/paths";
 
 const SHELL_SAFE_TOKEN = /^[a-zA-Z0-9_@%+=:,./-]+$/;
 
@@ -196,7 +196,24 @@ export class HookSettingsBuilder {
     return join(import.meta.dir, "pi-tempest-extension.ts");
   }
 
+  /**
+   * Set by the app when terminals are hosted by tempest-ptyd: agents then
+   * report to the daemon's hook socket, which outlives the app. Returning
+   * null falls back to the app's own socket.
+   */
+  static socketPathProvider: (() => string | null) | null = null;
+
   static get socketPath(): string {
+    const provided = HookSettingsBuilder.socketPathProvider?.();
+    if (provided) return provided;
+    return HookSettingsBuilder.appSocketPath;
+  }
+
+  /** The socket the app itself listens on (in-process terminals, and agents started before the daemon existed). */
+  static get appSocketPath(): string {
+    // A Tempest pointed at its own config dir (tests, a dev build run beside
+    // the installed app) must not take over the shared hook socket.
+    if (process.env.TEMPEST_CONFIG_DIR) return HOOK_SOCKET;
     return `/tmp/tempest-${process.getuid?.() ?? 501}.sock`;
   }
 

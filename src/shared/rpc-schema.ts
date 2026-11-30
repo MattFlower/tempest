@@ -96,7 +96,15 @@ export interface BunRequests {
     response: { success: boolean; error?: string };
   };
   attachTerminal: {
-    params: { id: string; cols: number; rows: number };
+    params: {
+      id: string;
+      cols: number;
+      rows: number;
+      /** Sent when reattaching a restored tab, so the backend can re-register the terminal. */
+      kind?: string;
+      workspacePath?: string;
+      cwd?: string;
+    };
     response: {
       success: boolean;
       replayBase64?: string;
@@ -1269,6 +1277,12 @@ export interface BunMessages {
     /** When true, update the workspace's pane tree without changing selectedWorkspacePath. */
     keepSelectedWorkspace?: boolean;
   };
+  /**
+   * Sent once after the saved layout is restored. Restoring assigns new
+   * terminal ids to tabs whose terminal was not running, so the backend's
+   * saved state must learn them before anything else changes the layout.
+   */
+  paneTreesRestored: { trees: Array<{ workspacePath: string; tree: PaneNodeState }> };
   saveLatencyStats: { id: string; stats: LatencyStats };
   terminalScrollbackUpdate: {
     entries: Array<{ terminalId: string; scrollback: string; cwd?: string }>;

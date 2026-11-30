@@ -30,6 +30,10 @@ export default {
       "src/bun/hooks/pi-tempest-extension.ts": "bun/pi-tempest-extension.ts",
       "src/cli/dist/tempest-cli.js": "bun/tempest-cli.js",
       "src/bun/native/dist/libtempest-macos-attention.dylib": "bun/libtempest-macos-attention.dylib",
+      // tempest-ptyd, the detached process that hosts terminals. It must stay
+      // a single self-contained file: an app update replaces the bundle on
+      // disk while an older daemon is still running from it.
+      "src/daemon/dist/tempest-ptyd.js": "bun/tempest-ptyd.js",
       // Launcher the Homebrew cask links onto PATH (`binary` stanza in
       // .github/workflows/release.yml). Keep the two paths in sync.
       "src/cli/tempest-launcher.sh": "bun/tempest",

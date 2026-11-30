@@ -37,6 +37,13 @@ config, or the native window chrome.
 2. **PaneNode is immutable:** All tree operations return new trees.
 3. **RPC hot path:** Terminal I/O uses fire-and-forget messages. Base64 encode PTY data. Sequence numbers for ordering.
 4. **Microtask coalescing:** PTY output batched via queueMicrotask.
+5. **Live sessions:** Terminals are hosted by `tempest-ptyd`, a detached daemon, so they outlive the app. Anything an agent is given an address for at spawn (PTY, hook socket, MCP URL and token) belongs to the daemon; the daemon relays and remembers but holds no Tempest logic. Never add a timer to the output path.
+
+## Live Sessions
+
+Quitting, crashing or updating Tempest leaves terminals and agents running; the next launch reattaches to the same processes and replays missed output. `PtyManager` (`src/bun/pty-manager.ts`) routes each terminal to `DaemonBackend` (`src/bun/pty-daemon-client.ts`, a client for the daemon in `src/daemon/`) or to the in-process `PtyHost` (`src/bun/pty-host.ts`) when the daemon is unavailable or `TEMPEST_NO_DAEMON=1`. The daemon lives in `~/.config/tempest/daemon/<channel>/` (channel = Electrobun `dev` / `canary` / `stable`), one per build of the daemon script, behind a `0600` socket and a token. After an update, daemons from earlier builds stay attach-only until their sessions end. Hooks, the MCP endpoint and agent-control records all go through the daemon so they survive a relaunch. Quit behaviour is the `sessionsOnQuit` setting (`keep` default); `tempest sessions list|stop` works while the app is closed.
+
+Read `AI_DOCS/live-sessions.md` before changing the daemon, its protocol (part of which is frozen forever), `PtyManager`, terminal restore, hook or MCP injection, or the quit path.
 
 ## Coding Agents
 
@@ -71,7 +78,7 @@ Same-user local processes with access to the `0600` discovery file (including sh
 
 ## Build
 
-`bun run dev` builds Tailwind CSS, the bundled `tempest` CLI, and the small macOS Objective-C attention helper dylib (`src/bun/native/macos-attention.m` → `src/bun/native/dist/libtempest-macos-attention.dylib`, providing clickable `UNUserNotificationCenter` notifications, Dock badge, and `NSSound` on top of Electrobun 2.x), then runs `bun x electrobun dev`. Requires Bun >= 1.4.5 and Xcode Command Line Tools (`clang`). `bun run typecheck` and `bun test` should both pass before committing.
+`bun run dev` builds Tailwind CSS, the bundled `tempest` CLI, the `tempest-ptyd` daemon bundle, and the small macOS Objective-C attention helper dylib (`src/bun/native/macos-attention.m` → `src/bun/native/dist/libtempest-macos-attention.dylib`, providing clickable `UNUserNotificationCenter` notifications, Dock badge, and `NSSound` on top of Electrobun 2.x), then runs `bun x electrobun dev`. Requires Bun >= 1.4.5 and Xcode Command Line Tools (`clang`). `bun run typecheck` and `bun test` should both pass before committing.
 
 ## Changelog
 

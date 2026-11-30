@@ -19,6 +19,7 @@ import {
   ControlService,
   type ControlWorkspaceManagerLike,
   type OpenTerminalTabPayload,
+  type PersistedTerminalRecord,
 } from "./control-service";
 import { ControlError, ControlExitCode } from "./types";
 
@@ -185,6 +186,7 @@ function makeHarness(options: {
   const activityTracker = new SessionActivityTracker();
   const scrollbackCache = new Map<string, { scrollback: string; cwd?: string }>();
   const openedTabs: OpenTerminalTabPayload[] = [];
+  const persisted = new Map<string, PersistedTerminalRecord>();
 
   const service = new ControlService({
     workspaceManager,
@@ -198,6 +200,8 @@ function makeHarness(options: {
     onAgentInboxChanged: options.onAgentInboxChanged,
     readWebviewTerminalOutput: options.readWebview,
     getControlInfoPath: () => join(tempRoot, "control.json"),
+    // Deep-copied, as it is when it crosses the daemon socket as JSON.
+    persistTerminalRecord: (id, record) => persisted.set(id, JSON.parse(JSON.stringify(record))),
     submitDelayMs: options.submitDelayMs ?? 0,
     userTypingGraceMs: options.userTypingGraceMs ?? 0,
   });
@@ -211,6 +215,7 @@ function makeHarness(options: {
     activityTracker,
     scrollbackCache,
     openedTabs,
+    persisted,
     service,
     cleanup: () => {
       service.dispose();
@@ -264,6 +269,63 @@ describe("ControlService", () => {
     expect(cmdStr).toContain("'--' 'Design feature X'");
     expect(spawned.env?.TEMPEST_AGENT_ID).toBe(created.agent!.id);
     expect(spawned.env?.TEMPEST_WORKSPACE_NAME).toBe("feature-x");
+  });
+
+  it("agent-control state survives an app restart for sessions that kept running", async () => {
+    const before = makeHarness();
+    cleanups.push(before.cleanup);
+    const wsPath = before.workspaces[0]!.path;
+
+    before.ptyManager.registerExisting("parent", 7001);
+    before.service.registerUiTerminal({ id: "parent", kind: "claude", workspacePath: wsPath, cwd: wsPath });
+    before.ptyManager.registerExisting("shell", 7002);
+    before.service.registerUiTerminal({ id: "shell", kind: "shell", workspacePath: wsPath, cwd: wsPath });
+    const child = await before.service.launchAgent({
+      agent: "claude",
+      workspace: wsPath,
+      fromAgentId: "parent",
+    });
+    // The child is mid-turn, so a message to it is queued, not delivered.
+    before.activityTracker.handleEvent({
+      eventType: "user_prompt",
+      pid: before.ptyManager.getPid(child.id)!,
+      cwd: wsPath,
+    } as any);
+    await before.service.sendAgentMessage({
+      targetId: child.id,
+      message: "queued while you were busy",
+      fromAgentId: "parent",
+    });
+    expect(before.ptyManager.getWrites(child.id).join("")).not.toContain("queued while you were busy");
+
+    // A new app process: same terminals still running, nothing in memory.
+    const after = makeHarness();
+    cleanups.push(after.cleanup);
+    const afterWs = after.workspaces[0]!.path;
+    after.ptyManager.registerExisting("parent", 7001);
+    after.ptyManager.registerExisting("shell", 7002);
+    after.ptyManager.registerExisting(child.id, 7003);
+    for (const [id, record] of before.persisted) {
+      // Workspace paths differ between the two harnesses' temp dirs.
+      const moved = record.agent ? { ...record, workspacePath: afterWs } : record;
+      after.service.restoreTerminalRecord(id, moved);
+    }
+
+    const agents = after.service.listAgents({ all: true });
+    expect(agents.map((a) => a.id).sort()).toEqual([child.id, "parent"].sort());
+    expect(agents.find((a) => a.id === child.id)!.parentAgentId).toBe("parent");
+
+    const inbox = after.service.getAgentMessages({ targetId: child.id });
+    expect(inbox.messages.map((m) => m.text)).toEqual(["queued while you were busy"]);
+    expect(after.service.getPendingInboxState(child.id).messages).toHaveLength(1);
+
+    // The shell is still off limits.
+    await expect(after.service.readAgentOutput({ targetId: "shell" })).rejects.toThrow();
+
+    // Once the agent goes idle, the queued message is finally delivered.
+    after.activityTracker.handleEvent({ eventType: "stop", pid: 7003, cwd: afterWs } as any);
+    await Bun.sleep(50);
+    expect(after.ptyManager.getWrites(child.id).join("")).toContain("queued while you were busy");
   });
 
   it("refuses to list or control shell and editor terminals (403 forbidden)", async () => {

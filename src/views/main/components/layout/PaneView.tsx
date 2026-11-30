@@ -59,6 +59,7 @@ function TabContent({ tab, paneId, isFocused, isVisible, workspacePath }: { tab:
           workspacePath={workspacePath}
           sessionId={tab.sessionId}
           prestarted={tab.prestarted}
+          reattach={tab.reattach}
           resume={tab.resume}
           isFocused={isFocused}
           isVisible={isVisible}

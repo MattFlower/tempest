@@ -55,6 +55,14 @@ export class SessionActivityTracker {
     }
   }
 
+  /**
+   * Treat a session as having had real user input. For a session whose early
+   * hook history (including its user_prompt) is no longer available.
+   */
+  assumeActivated(pid: number): void {
+    this.activatedSessions.add(pid);
+  }
+
   handleEvent(event: HookEvent): void {
     const seq = ++this.eventSeq;
     const now = Date.now();

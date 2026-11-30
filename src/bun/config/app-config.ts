@@ -243,6 +243,9 @@ export function normalizeConfig(raw: unknown): AppConfig {
   if (kb) normalized.keybindings = kb;
 
   if (typeof raw.lspDisabled === "boolean") normalized.lspDisabled = raw.lspDisabled;
+  if (raw.sessionsOnQuit === "keep" || raw.sessionsOnQuit === "stop") {
+    normalized.sessionsOnQuit = raw.sessionsOnQuit;
+  }
   if (typeof raw.subscriptionQuotasDisabled === "boolean") {
     normalized.subscriptionQuotasDisabled = raw.subscriptionQuotasDisabled;
   }

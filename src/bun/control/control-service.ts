@@ -99,6 +99,11 @@ export interface ControlServiceDeps {
     raw?: boolean;
   }) => Promise<{ ok: boolean; lines?: string[]; text?: string; error?: string } | null>;
   getControlInfoPath?: () => string | null;
+  /**
+   * Called whenever a terminal's durable agent-control state changes
+   * (registration, parent/sender links, inbox, queued messages).
+   */
+  persistTerminalRecord?: (terminalId: string, record: PersistedTerminalRecord) => void;
   /** Delay between writing text and sending `\r` to submit in TUI agents. */
   submitDelayMs?: number;
   /** Quiet window (ms) after the user's last keystroke before auto-delivering queued replies. */
@@ -134,6 +139,26 @@ interface AgentRecord {
   /** Bounded ring buffer of recent non-raw incoming messages so lost PTY pastes remain retrievable. */
   inbox: AgentInboxMessage[];
 }
+
+/**
+ * What is kept about a terminal outside the app process (in tempest-ptyd) so
+ * agent control still works for sessions that outlive an app restart.
+ */
+export type PersistedTerminalRecord =
+  | { agent: false; kind: string; workspacePath?: string; cwd?: string }
+  | {
+      agent: true;
+      kind: AgentKind;
+      label: string;
+      workspacePath: string;
+      parentAgentId?: string;
+      lastSenderAgentId?: string;
+      createdAt: string;
+      hooksActive?: boolean;
+      hooksDisabledReason?: string;
+      queuedMessages: QueuedMessage[];
+      inbox: AgentInboxMessage[];
+    };
 
 interface ActiveWaiter {
   targetId: string;
@@ -489,6 +514,58 @@ export class ControlService {
     return env;
   }
 
+  private persistRecord(terminalId: string): void {
+    const persist = this.deps.persistTerminalRecord;
+    if (!persist) return;
+    const record = this.agentRecords.get(terminalId);
+    if (!record || record.exited) return;
+    persist(terminalId, {
+      agent: true,
+      kind: record.kind,
+      label: record.label,
+      workspacePath: record.workspacePath,
+      parentAgentId: record.parentAgentId,
+      lastSenderAgentId: record.lastSenderAgentId,
+      createdAt: record.createdAt,
+      hooksActive: record.hooksActive,
+      hooksDisabledReason: record.hooksDisabledReason,
+      queuedMessages: record.queuedMessages,
+      inbox: record.inbox,
+    });
+  }
+
+  /**
+   * Re-create the record of a terminal that was already running when the
+   * app started (it survived the previous quit). Does nothing if the
+   * terminal is already known.
+   */
+  restoreTerminalRecord(terminalId: string, persisted: PersistedTerminalRecord): void {
+    if (!persisted || typeof persisted !== "object") return;
+    if (!persisted.agent) {
+      if (!this.agentRecords.has(terminalId)) this.nonAgentTerminalIds.add(terminalId);
+      return;
+    }
+    if (this.agentRecords.has(terminalId) || !isAgentKind(persisted.kind)) return;
+    this.nonAgentTerminalIds.delete(terminalId);
+    const record: AgentRecord = {
+      id: terminalId,
+      kind: persisted.kind,
+      label: persisted.label,
+      workspacePath: persisted.workspacePath,
+      parentAgentId: persisted.parentAgentId,
+      lastSenderAgentId: persisted.lastSenderAgentId,
+      createdAt: persisted.createdAt,
+      hooksActive: persisted.hooksActive,
+      hooksDisabledReason: persisted.hooksDisabledReason,
+      exited: false,
+      queuedMessages: Array.isArray(persisted.queuedMessages) ? persisted.queuedMessages : [],
+      inbox: Array.isArray(persisted.inbox) ? persisted.inbox : [],
+    };
+    this.agentRecords.set(terminalId, record);
+    // Messages that were waiting for the agent to go idle are still owed.
+    if (record.queuedMessages.length > 0) this.scheduleDeferredFlush(terminalId);
+  }
+
   /**
    * Register a terminal launched from the UI (`createTerminal` RPC) so
    * `ControlService` knows whether it is a controllable agent or a forbidden
@@ -515,6 +592,7 @@ export class ControlService {
           existing.hooksActive = hookStatus.hooksActive;
           existing.hooksDisabledReason = hookStatus.hooksDisabledReason;
         }
+        this.persistRecord(params.id);
         return;
       }
       this.agentRecords.set(params.id, {
@@ -529,9 +607,16 @@ export class ControlService {
         queuedMessages: [],
         inbox: [],
       });
+      this.persistRecord(params.id);
     } else if (params.kind) {
       // Explicit non-agent terminal (shell, editor, etc.)
       this.nonAgentTerminalIds.add(params.id);
+      this.deps.persistTerminalRecord?.(params.id, {
+        agent: false,
+        kind: params.kind,
+        workspacePath: wsPath,
+        cwd: params.cwd,
+      });
     }
   }
 
@@ -894,7 +979,7 @@ export class ControlService {
       parentAgentId,
     });
 
-    const created = this.deps.ptyManager.create({
+    const created = await this.deps.ptyManager.create({
       id: terminalId,
       command,
       cwd: workspacePath,
@@ -928,6 +1013,7 @@ export class ControlService {
       inbox: [],
     };
     this.agentRecords.set(terminalId, record);
+    this.persistRecord(terminalId);
 
     // Push tab creation to the webview (which updates PaneNode immutably and
     // mounts TerminalPane in prestarted attach mode).
@@ -993,6 +1079,7 @@ export class ControlService {
     const senderInfo = this.resolveOptionalSender(params.fromAgentId);
     if (senderInfo && senderInfo.id !== target.id) {
       target.lastSenderAgentId = senderInfo.id;
+      this.persistRecord(target.id);
     }
 
     const bodyForFormat = raw ? params.message : sanitizeNonRawMessage(params.message);
@@ -2041,6 +2128,7 @@ export class ControlService {
   }
 
   private emitAgentInboxChanged(terminalId: string): void {
+    this.persistRecord(terminalId);
     const nextVersion = (this.inboxVersions.get(terminalId) ?? 0) + 1;
     this.inboxVersions.set(terminalId, nextVersion);
     if (!this.deps.onAgentInboxChanged) return;

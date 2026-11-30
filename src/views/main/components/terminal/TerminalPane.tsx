@@ -36,6 +36,8 @@ interface TerminalPaneProps {
   initialCommand?: string[];
   /** PTY was already spawned by the backend (CLI/control API); attach & replay instead of spawning. */
   prestarted?: boolean;
+  /** Restored tab whose terminal was still running at launch; attach to it, falling back to a normal start. */
+  reattach?: boolean;
   resume?: boolean;
   isFocused: boolean;
   isVisible: boolean;
@@ -53,6 +55,7 @@ export function TerminalPane({
   sessionId,
   initialCommand,
   prestarted,
+  reattach,
   resume,
   isFocused,
   isVisible,
@@ -75,6 +78,7 @@ export function TerminalPane({
   const sessionIdRef = useRef(sessionId);
   const initialCommandRef = useRef(initialCommand);
   const prestartedRef = useRef(prestarted);
+  const reattachRef = useRef(reattach);
   const resumeRef = useRef(resume);
   const scrollbackContentRef = useRef(scrollbackContent);
 
@@ -120,15 +124,19 @@ export function TerminalPane({
       });
     };
 
-    // Restore saved scrollback before PTY starts
-    const savedScrollback = scrollbackContentRef.current;
-    if (savedScrollback) {
+    // Restore saved scrollback before PTY starts. A tab reattaching to a
+    // terminal that is still running skips this: the backend replays the
+    // terminal's real output instead. It is kept for the fallback below.
+    const restoreSavedScrollback = () => {
+      const savedScrollback = scrollbackContentRef.current;
+      if (!savedScrollback) return;
       instance.terminal.write(savedScrollback);
       instance.terminal.write(
         "\r\n\x1b[90m--- previous session restored ---\x1b[0m\r\n\r\n",
       );
       scrollbackContentRef.current = undefined;
-    }
+    };
+    if (!reattachRef.current) restoreSavedScrollback();
 
     const dims = instance.proposeDimensions();
     const cols = dims?.cols ?? 80;
@@ -136,7 +144,8 @@ export function TerminalPane({
 
     // Build the right command based on tab kind via RPC
     let unmounted = false;
-    const isReattaching = prestartedRef.current || isTerminalOutputHeld(terminalId);
+    const isReattaching =
+      prestartedRef.current || reattachRef.current || isTerminalOutputHeld(terminalId);
     let attachPending = isReattaching;
     let deferredExitCode: number | null = null;
 
@@ -153,8 +162,26 @@ export function TerminalPane({
       attachPending = true;
       holdTerminalOutput(terminalId);
       try {
-        const res = await api.attachTerminal({ id: terminalId, cols, rows });
+        const res = await api.attachTerminal({
+          id: terminalId,
+          cols,
+          rows,
+          kind: tabKindRef.current,
+          workspacePath: workspacePathRef.current ?? cwdRef.current,
+          cwd: cwdRef.current,
+        });
         if (unmounted) return;
+        if (!res.success && reattachRef.current) {
+          // The terminal ended between launch and attach. Restore the tab
+          // the way a tab with no live terminal is restored.
+          reattachRef.current = false;
+          attachPending = false;
+          cancelTerminalOutputHold(terminalId);
+          restoreSavedScrollback();
+          await createTerminalWithCommand();
+          return;
+        }
+        if (res.success) reattachRef.current = false;
         if (res.success) {
           if (res.replayBase64) {
             const bytes = Uint8Array.from(atob(res.replayBase64), (c) => c.charCodeAt(0));

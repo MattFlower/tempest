@@ -102,6 +102,7 @@ function createHarness(initialConfig?: Partial<AppConfig>) {
       agent?: string;
       activated?: boolean;
       state?: ActivityState;
+      alreadySeen?: boolean;
     },
   ) => {
     const event: HookEvent = {
@@ -124,7 +125,7 @@ function createHarness(initialConfig?: Partial<AppConfig>) {
       activated: opts?.activated ?? true,
       updatedAt: clock,
     };
-    manager.handleActivityEvent(event, snap);
+    manager.handleActivityEvent(event, snap, undefined, { alreadySeen: opts?.alreadySeen });
   };
 
   return {
@@ -726,5 +727,63 @@ describe("AttentionManager", () => {
     h.emitHook(88, "pre_tool_use", { activated: false, cwd: "/ws/b" });
     h.emitHook(88, "stop", { activated: false, cwd: "/ws/b" });
     expect(h.manager.getSnapshot().byTerminalId["restored-bg"]?.state).toBe("done_unseen");
+  });
+
+  it("rebuilds state from replayed history an earlier run already showed without raising anything new", () => {
+    const h = createHarness();
+    h.pidToTerminal.set(201, "kept-done");
+    h.pidToTerminal.set(202, "kept-working");
+    h.pidToTerminal.set(203, "kept-prompt");
+    h.manager.updateVisibility({ windowFocused: true, visibleTerminalIds: ["other-term"] });
+
+    // Replay arrives in one burst at launch, before the saved markers.
+    h.emitHook(201, "user_prompt", { alreadySeen: true });
+    h.emitHook(201, "stop", { alreadySeen: true });
+    h.emitHook(202, "user_prompt", { alreadySeen: true });
+    h.emitHook(203, "user_prompt", { alreadySeen: true });
+    h.emitHook(203, "permission_request", { alreadySeen: true });
+
+    const snap = h.manager.getSnapshot();
+    expect(snap.byTerminalId["kept-done"]?.state).toBe("idle");
+    expect(snap.byTerminalId["kept-working"]?.state).toBe("working");
+    expect(snap.byTerminalId["kept-prompt"]?.state).toBe("needs_input");
+    h.advance(10_000);
+    expect(h.postedNotifications).toHaveLength(0);
+
+    // The saved marker for a turn that was still unseen at quit goes on top.
+    h.manager.restoreUnseenTerminals([
+      { terminalId: "kept-done", workspacePath: "/ws/alpha", tabKind: PaneTabKind.Claude },
+    ]);
+    expect(h.manager.getSnapshot().byTerminalId["kept-done"]?.state).toBe("done_unseen");
+    expect(h.postedNotifications).toHaveLength(0);
+  });
+
+  it("marks a turn that finished while Tempest was closed as done_unseen", () => {
+    const h = createHarness();
+    h.pidToTerminal.set(211, "kept");
+    h.manager.updateVisibility({ windowFocused: true, visibleTerminalIds: ["other-term"] });
+
+    h.emitHook(211, "user_prompt", { alreadySeen: true });
+    // Nobody was connected for the stop: it is news.
+    h.emitHook(211, "stop");
+    expect(h.manager.getSnapshot().byTerminalId["kept"]?.state).toBe("done_unseen");
+    expect(h.manager.getSnapshot().badgeCount).toBe(1);
+  });
+
+  it("closes a replayed permission prompt that was answered before the quit", () => {
+    const h = createHarness();
+    h.pidToTerminal.set(221, "kept");
+    h.manager.updateVisibility({ windowFocused: true, visibleTerminalIds: ["other-term"] });
+
+    h.emitHook(221, "user_prompt", { alreadySeen: true });
+    h.emitHook(221, "permission_request", { alreadySeen: true });
+    expect(h.manager.getSnapshot().byTerminalId["kept"]?.state).toBe("needs_input");
+
+    // The journal also holds the app's note that the user answered it.
+    expect(h.manager.clearNeedsInput("kept")).toBeTrue();
+    expect(h.manager.getSnapshot().byTerminalId["kept"]?.state).toBe("working");
+    expect(h.manager.clearNeedsInput("kept")).toBeFalse();
+    h.advance(10_000);
+    expect(h.postedNotifications).toHaveLength(0);
   });
 });

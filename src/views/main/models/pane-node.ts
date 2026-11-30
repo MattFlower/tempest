@@ -41,6 +41,8 @@ export interface PaneTab {
   webpageId?: string;
   /** Transient: lets the show_markdown MCP handler find an existing pane to reload. */
   markdownId?: string;
+  /** Transient: editor tab opened from the session panel marks the lines this session changed. */
+  sessionChanges?: { agentKind: "claude" | "codex" | "pi" | "antigravity"; sessionId?: string; workspacePath: string };
 }
 
 export interface Pane {

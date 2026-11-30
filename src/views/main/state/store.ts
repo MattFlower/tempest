@@ -6,6 +6,38 @@
 // ============================================================
 
 import { create } from "zustand";
+
+// Session panel layout is a per-machine UI preference, kept in localStorage.
+const SESSION_PANEL_KEY = "tempest.sessionPanel";
+export const SESSION_PANEL_MIN_WIDTH = 240;
+export const SESSION_PANEL_MAX_WIDTH = 560;
+
+function readStoredSessionPanel(): { visible: boolean; width: number } {
+  try {
+    const raw = localStorage.getItem(SESSION_PANEL_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const width = Number(parsed.width);
+      return {
+        visible: parsed.visible !== false,
+        width: Number.isFinite(width)
+          ? Math.min(SESSION_PANEL_MAX_WIDTH, Math.max(SESSION_PANEL_MIN_WIDTH, width))
+          : 300,
+      };
+    }
+  } catch {
+    /* storage unavailable */
+  }
+  return { visible: true, width: 300 };
+}
+
+function writeStoredSessionPanel(value: { visible: boolean; width: number }): void {
+  try {
+    localStorage.setItem(SESSION_PANEL_KEY, JSON.stringify(value));
+  } catch {
+    /* storage unavailable */
+  }
+}
 import type { SourceRepo, TempestWorkspace, WorkspaceSidebarInfo, AppConfig } from "../models/workspace";
 import { type ActivityState, type AgentInboxState, ViewMode, type DirEntry, type SidebarView, type VCSStatusResult } from "../../../shared/ipc-types";
 import type {
@@ -97,6 +129,9 @@ export interface TempestStore {
   sidebarWidth: number;
   sidebarVisible: boolean;
   activeSidebarView: SidebarView;
+  /** Right-hand session panel (environment, context, changes, artifacts, PRs, sources). */
+  sessionPanelVisible: boolean;
+  sessionPanelWidth: number;
   commandPaletteVisible: boolean;
   commandPaletteInitialMode: "commands" | "files";
   recentFilesPaletteVisible: boolean;
@@ -151,6 +186,8 @@ export interface TempestStore {
 
   setSidebarWidth: (width: number) => void;
   toggleSidebar: () => void;
+  toggleSessionPanel: () => void;
+  setSessionPanelWidth: (width: number) => void;
   setActiveSidebarView: (view: SidebarView) => void;
   activateSidebarView: (view: SidebarView) => void;
 
@@ -307,6 +344,8 @@ export const useStore = create<TempestStore>((set) => ({
   sidebarWidth: 240,
   sidebarVisible: true,
   activeSidebarView: "workspaces" as const,
+  sessionPanelVisible: readStoredSessionPanel().visible,
+  sessionPanelWidth: readStoredSessionPanel().width,
   commandPaletteVisible: false,
   commandPaletteInitialMode: "commands" as const,
   recentFilesPaletteVisible: false,
@@ -403,6 +442,16 @@ export const useStore = create<TempestStore>((set) => ({
 
   setSidebarWidth: (width) => set({ sidebarWidth: width }),
   toggleSidebar: () => set((s) => ({ sidebarVisible: !s.sidebarVisible })),
+  toggleSessionPanel: () =>
+    set((s) => {
+      writeStoredSessionPanel({ visible: !s.sessionPanelVisible, width: s.sessionPanelWidth });
+      return { sessionPanelVisible: !s.sessionPanelVisible };
+    }),
+  setSessionPanelWidth: (width) =>
+    set((s) => {
+      writeStoredSessionPanel({ visible: s.sessionPanelVisible, width });
+      return { sessionPanelWidth: width };
+    }),
   setActiveSidebarView: (view) => set({ activeSidebarView: view }),
   activateSidebarView: (view) =>
     set((s) => {

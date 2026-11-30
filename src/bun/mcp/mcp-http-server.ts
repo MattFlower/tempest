@@ -6,6 +6,7 @@
 // /mcp/{workspaceKey}) authenticated with a per-session HMAC token.
 // ============================================================
 
+import { existsSync, readdirSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
@@ -188,6 +189,27 @@ export class McpHttpServer {
     this.isToolEnabled = options.isToolEnabled ?? (() => true);
     this.controlService = options.controlService ?? null;
     this.resolveWorkspacePath = options.resolveWorkspacePath ?? null;
+  }
+
+  /**
+   * Find the HTML a show_* call rendered, by its page/diagram/markdown id.
+   * Files live at `<dir>/<workspaceKey>/<id>.html`; the id is a UUID.
+   */
+  previewFileFor(kind: "webpage" | "markdown" | "mermaid", id: string): string | undefined {
+    if (!UUID_REGEX.test(id)) return undefined;
+    const dir =
+      kind === "webpage" ? this.webpagePreviewsDir : kind === "mermaid" ? this.mermaidDiagramsDir : this.markdownPreviewsDir;
+    let keys: string[];
+    try {
+      keys = readdirSync(dir);
+    } catch {
+      return undefined;
+    }
+    for (const key of keys) {
+      const candidate = join(dir, key, `${id}.html`);
+      if (existsSync(candidate)) return candidate;
+    }
+    return undefined;
   }
 
   /** Attach or replace the ControlService + workspace resolver backing agent-control tools. */

@@ -1177,3 +1177,96 @@ export interface AgentInboxState {
   reason?: "typing" | "working" | "needs_input" | "held";
   messages: AgentPendingMessageView[];
 }
+
+// --- Session insights (right toolbar) ---
+
+export type SessionInsightsAgentKind = "claude" | "codex" | "pi" | "antigravity";
+
+export interface SessionInsightsRequest {
+  workspacePath: string;
+  agentKind?: SessionInsightsAgentKind;
+  /** Claude / Codex / Antigravity: session id. Pi: absolute path to the session file. */
+  sessionId?: string;
+}
+
+export interface SessionContextCategory {
+  key: "system" | "attachments" | "user" | "assistant" | "toolCalls" | "toolResults";
+  label: string;
+  tokens: number;
+}
+
+export interface SessionContextUsage {
+  /** Tokens in the context window as of the latest model call. */
+  usedTokens: number;
+  windowTokens: number;
+  /** Per-category split. Categories are estimated from character counts and scaled to `usedTokens`. */
+  categories: SessionContextCategory[];
+  compactions: number;
+}
+
+export interface SessionChangedFile {
+  path: string;
+  edits: number;
+  added: number;
+  removed: number;
+  lastAt?: string;
+}
+
+export interface SessionArtifact {
+  /** page_id / diagram_id / markdown_id when known. */
+  id?: string;
+  /** webpage / markdown / mermaid: Tempest's show_* MCP tools. published: Claude Code's Artifact tool. */
+  kind: "webpage" | "markdown" | "mermaid" | "published";
+  title: string;
+  /** Rendered HTML file on disk (show_*), or the local source file (published), when known. */
+  filePath?: string;
+  /** published: the claude.ai artifact URL. */
+  url?: string;
+  updates: number;
+  lastAt?: string;
+}
+
+export interface SessionPullRequest {
+  url: string;
+  repo: string;
+  number: number;
+}
+
+export interface SessionSource {
+  /** URL for fetched pages; search text for searches. */
+  target: string;
+  kind: "fetch" | "search";
+  count: number;
+  lastAt?: string;
+}
+
+export interface SessionInsights {
+  agentKind?: SessionInsightsAgentKind;
+  sessionId?: string;
+  transcriptPath?: string;
+  title?: string;
+  machine: { hostname: string; user: string; platform: string };
+  cwd: string;
+  gitBranch?: string;
+  isWorktree?: boolean;
+  additionalDirectories: string[];
+  model?: string;
+  context?: SessionContextUsage;
+  files: SessionChangedFile[];
+  artifacts: SessionArtifact[];
+  pullRequests: SessionPullRequest[];
+  sources: SessionSource[];
+  turns: number;
+  toolCalls: number;
+}
+
+export interface SessionFileBaselineRequest extends SessionInsightsRequest {
+  filePath: string;
+}
+
+export interface SessionFileBaseline {
+  /** The file before the session changed it; "" when the session created it; null when unknown. */
+  content: string | null;
+  /** session-start: exact pre-session text. commit: last committed version (includes others' changes). */
+  source: "session-start" | "commit" | "none";
+}

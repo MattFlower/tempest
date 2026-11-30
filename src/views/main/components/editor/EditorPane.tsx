@@ -9,6 +9,7 @@ import { useState, useEffect } from "react";
 import { PaneTabKind, EditorType } from "../../../../shared/ipc-types";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { MonacoEditorPane } from "./MonacoEditorPane";
+import type { SessionChangesRef } from "./session-change-markers";
 import { api } from "../../state/rpc-client";
 import { useStore } from "../../state/store";
 
@@ -21,6 +22,7 @@ interface EditorPaneProps {
   isFocused: boolean;
   isVisible: boolean;
   onCloseRequest?: () => void;
+  sessionChanges?: SessionChangesRef;
 }
 
 export function EditorPane({
@@ -32,6 +34,7 @@ export function EditorPane({
   isFocused,
   isVisible,
   onCloseRequest,
+  sessionChanges,
 }: EditorPaneProps) {
   const config = useStore((s) => s.config);
 
@@ -47,6 +50,7 @@ export function EditorPane({
         lineNumber={lineNumber}
         isFocused={isFocused}
         onCloseRequest={onCloseRequest}
+        sessionChanges={sessionChanges}
       />
     );
   }

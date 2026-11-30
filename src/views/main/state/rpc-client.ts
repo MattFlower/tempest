@@ -154,7 +154,7 @@ function updateTabSessionId(node: any, terminalId: string, sessionId: string): a
  * reload the mounted webview rather than spawn a new pane — so Claude can
  * iterate on content without cluttering the UI.
  */
-async function upsertPreviewPane(params: {
+export async function upsertPreviewPane(params: {
   workspacePath: string;
   title: string;
   filePath: string;
@@ -1063,6 +1063,10 @@ export const api = {
     rpcRequest.getAIContextForFile({ filePath, projectPath }),
   getAITimelineForFile: (filePath: string, projectPath?: string) =>
     rpcRequest.getAITimelineForFile({ filePath, projectPath }),
+  getSessionInsights: (req: import("../../../shared/ipc-types").SessionInsightsRequest) =>
+    rpcRequest.getSessionInsights(req),
+  getSessionFileBaseline: (req: import("../../../shared/ipc-types").SessionFileBaselineRequest) =>
+    rpcRequest.getSessionFileBaseline(req),
 
   // Repo URL (GitHub)
   getRepoGitHubUrl: (workspacePath: string) =>

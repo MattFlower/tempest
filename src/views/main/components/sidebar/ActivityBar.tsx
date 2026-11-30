@@ -73,6 +73,10 @@ export function ActivityBar() {
   const setProgressActive = useStore((s) => s.setProgressViewActive);
   const scheduledWorkActive = useStore((s) => s.scheduledWorkViewActive);
   const setScheduledWorkActive = useStore((s) => s.setScheduledWorkViewActive);
+  const codeReviewActive = useStore((s) => s.codeReviewViewActive);
+  const setCodeReviewActive = useStore((s) => s.setCodeReviewViewActive);
+  const clearAppOverlays = useStore((s) => s.clearAppOverlays);
+  const appOverlayActive = progressActive || scheduledWorkActive || codeReviewActive;
   const runPaneVisible = useStore((s) =>
     selectedWorkspacePath ? (s.runPaneVisible[selectedWorkspacePath] ?? false) : false,
   );
@@ -103,26 +107,21 @@ export function ActivityBar() {
   }, [selectedWorkspacePath]);
 
   const isSidebarViewActive = (view: SidebarView) =>
-    !progressActive && !scheduledWorkActive && sidebarVisible && activeSidebarView === view;
+    !appOverlayActive && sidebarVisible && activeSidebarView === view;
 
-  const handleToggleProgress = () => {
-    if (!progressActive) setScheduledWorkActive(false);
-    setProgressActive(!progressActive);
-  };
-
-  const handleToggleScheduledWork = () => {
-    if (!scheduledWorkActive) setProgressActive(false);
-    setScheduledWorkActive(!scheduledWorkActive);
-  };
+  // The app-level views (Progress / Scheduled Work / Code Review) are
+  // mutually exclusive; the store setters close the others.
+  const handleToggleProgress = () => setProgressActive(!progressActive);
+  const handleToggleScheduledWork = () => setScheduledWorkActive(!scheduledWorkActive);
+  const handleToggleCodeReview = () => setCodeReviewActive(!codeReviewActive);
 
   // The top view icons act as a radio group: activating one deactivates the
-  // others. Workspaces/Files control sidebar visibility, Dashboard/VCS control
-  // viewMode, Progress is its own flag — without the cross-clearing below, two
-  // icons from different groups could light up at once.
+  // others. Workspaces/Files control sidebar visibility, VCS controls
+  // viewMode, the app-level views are their own flags — without the
+  // cross-clearing below, two icons from different groups could light up at once.
   const handleShowSidebarView = (view: SidebarView) => {
-    const forceShow = progressActive || scheduledWorkActive || (!!selectedWorkspacePath && viewMode !== ViewMode.Terminal);
-    if (progressActive) setProgressActive(false);
-    if (scheduledWorkActive) setScheduledWorkActive(false);
+    const forceShow = appOverlayActive || (!!selectedWorkspacePath && viewMode !== ViewMode.Terminal);
+    if (appOverlayActive) clearAppOverlays();
     if (selectedWorkspacePath && viewMode !== ViewMode.Terminal) {
       setViewMode(selectedWorkspacePath, ViewMode.Terminal);
     }
@@ -134,22 +133,20 @@ export function ActivityBar() {
     activateSidebarView(view);
   };
 
-  // Clicking the currently-active Dashboard/VCS icon returns the workspace to
+  // Clicking the currently-active VCS icon returns the workspace to
   // Terminal mode; otherwise we enter the mode and close the sidebar so the
   // Workspaces/Files icon deactivates.
   const handleSelectMode = (mode: ViewMode) => {
     if (!selectedWorkspacePath) return;
-    const wasProgress = progressActive || scheduledWorkActive;
-    if (wasProgress) setProgressActive(false);
-    if (scheduledWorkActive) setScheduledWorkActive(false);
-    const alreadyActive = !wasProgress && viewMode === mode;
+    const wasOverlay = appOverlayActive;
+    if (wasOverlay) clearAppOverlays();
+    const alreadyActive = !wasOverlay && viewMode === mode;
     setViewMode(selectedWorkspacePath, alreadyActive ? ViewMode.Terminal : mode);
     if (!alreadyActive && sidebarVisible) toggleSidebar();
   };
 
   const workspaceModeDisabled = !selectedWorkspacePath;
-  const dashboardActive = !progressActive && !scheduledWorkActive && viewMode === ViewMode.Dashboard;
-  const vcsActive = !progressActive && !scheduledWorkActive && viewMode === ViewMode.VCS;
+  const vcsActive = !appOverlayActive && viewMode === ViewMode.VCS;
 
   return (
     <div
@@ -244,17 +241,18 @@ export function ActivityBar() {
         </svg>
       </IconButton>
       <IconButton
-        title="Dashboard (⌘4)"
-        isActive={dashboardActive}
-        onClick={() => handleSelectMode(ViewMode.Dashboard)}
-        disabled={workspaceModeDisabled}
+        title="Code Review (⌘4)"
+        isActive={codeReviewActive}
+        onClick={handleToggleCodeReview}
       >
-        {/* Bar chart — dashboard metrics. */}
+        {/* Pull request — two commits joined by a merge arrow. */}
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-          <line x1="3" y1="20" x2="21" y2="20" />
-          <line x1="6" y1="20" x2="6" y2="13" />
-          <line x1="12" y1="20" x2="12" y2="5" />
-          <line x1="18" y1="20" x2="18" y2="10" />
+          <circle cx="6" cy="6" r="2" />
+          <circle cx="6" cy="18" r="2" />
+          <circle cx="18" cy="18" r="2" />
+          <path d="M6 8v8" />
+          <path d="M18 16V9a3 3 0 0 0-3-3h-4" />
+          <path d="M13 3.5 10.5 6 13 8.5" />
         </svg>
       </IconButton>
       <IconButton

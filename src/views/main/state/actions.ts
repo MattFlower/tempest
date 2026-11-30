@@ -809,8 +809,7 @@ export function focusAgentTab(workspacePath: string, terminalId: string): boolea
     resolvedWorkspacePath = workspacePath;
   }
 
-  if (store.progressViewActive) store.setProgressViewActive(false);
-  if (store.scheduledWorkViewActive) store.setScheduledWorkViewActive(false);
+  store.clearAppOverlays();
 
   if (store.selectedWorkspacePath !== resolvedWorkspacePath) {
     store.selectWorkspace(resolvedWorkspacePath);

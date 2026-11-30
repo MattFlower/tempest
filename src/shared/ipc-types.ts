@@ -72,7 +72,6 @@ export type DefaultWorkspacePaneKind = typeof DEFAULT_WORKSPACE_PANE_KINDS[numbe
 
 export enum ViewMode {
   Terminal = "terminal",
-  Dashboard = "dashboard",
   VCS = "vcs",
 }
 
@@ -705,12 +704,87 @@ export interface RepoSettings {
 
 // --- Assigned PRs ---
 
-export interface AssignedPR {
+// --- Code Review view ---
+
+/** A row in the Code Review list (from `gh search prs`). */
+export interface CodeReviewPR {
   owner: string;
   repo: string;
   number: number;
   title: string;
   url: string;
+  author: string;
+  isDraft: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CodeReviewLists {
+  authored: CodeReviewPR[];
+  needsMyReview: CodeReviewPR[];
+  needsTeamReview: CodeReviewPR[];
+  /** First gh error, if any section failed (e.g. not logged in). */
+  error?: string;
+  fetchedAt: string;
+}
+
+export type CodeReviewCheckState = "success" | "failure" | "pending" | "neutral" | "skipped";
+
+export interface CodeReviewCheck {
+  name: string;
+  workflow?: string;
+  state: CodeReviewCheckState;
+  url?: string;
+}
+
+export interface CodeReviewReviewer {
+  /** User login, or team slug when `isTeam`. */
+  login: string;
+  isTeam: boolean;
+  state: "requested" | "approved" | "changes_requested" | "commented" | "dismissed";
+}
+
+export type CodeReviewReviewEvent = "approve" | "request_changes" | "comment";
+export type CodeReviewMergeMethod = "merge" | "squash" | "rebase";
+
+export interface CodeReviewDetail {
+  owner: string;
+  repo: string;
+  number: number;
+  title: string;
+  body: string;
+  url: string;
+  state: "open" | "draft" | "merged" | "closed";
+  author: string;
+  createdAt: string;
+  updatedAt: string;
+  headRefName: string;
+  baseRefName: string;
+  headRefOid: string;
+  /** True when the head branch lives in a fork. */
+  isCrossRepository: boolean;
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+  reviewDecision: string | null;
+  reviewers: CodeReviewReviewer[];
+  checks: CodeReviewCheck[];
+  labels: { name: string; color: string }[];
+  /** The signed-in gh user, so the UI can tell the user's own PRs apart. */
+  viewerLogin: string | null;
+  /** The Tempest repo for this PR, and the workspace that has it checked out. */
+  local: {
+    repoId: string;
+    repoName: string;
+    workspacePath: string | null;
+    /**
+     * Whether that workspace contains the PR's latest commit (headRefOid).
+     * False when it's behind or diverged; null when there's no workspace
+     * or the check couldn't run.
+     */
+    upToDate: boolean | null;
+  } | null;
 }
 
 // --- PR Feedback ---

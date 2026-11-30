@@ -111,6 +111,19 @@ export interface TempestStore {
   scheduledWorkViewActive: boolean;
   setScheduledWorkViewActive: (active: boolean) => void;
 
+  // --- Code Review view (app-level, cross-repo) ---
+  codeReviewViewActive: boolean;
+  setCodeReviewViewActive: (active: boolean) => void;
+
+  /** Close whichever app-level view (Progress / Scheduled Work / Code Review) is open. */
+  clearAppOverlays: () => void;
+  /** A PR another view asked Code Review to show; `nonce` makes repeats re-fire. */
+  codeReviewRequest: { url: string; nonce: number } | null;
+  /** Open the Code Review view, optionally on a specific PR URL. */
+  openCodeReview: (prURL?: string) => void;
+  /** Called by the Code Review view once it has shown the requested PR. */
+  consumeCodeReviewRequest: () => void;
+
   // --- Developer tools (eruda) — rendered as a bottom pane ---
   devtoolsVisible: boolean;
   setDevtoolsVisible: (visible: boolean) => void;
@@ -317,11 +330,39 @@ export const useStore = create<TempestStore>((set) => ({
   isFileTreeDragActive: false,
   setFileTreeDragActive: (active) => set({ isFileTreeDragActive: active }),
 
+  // The app-level views are mutually exclusive: opening one closes the others.
   progressViewActive: false,
-  setProgressViewActive: (active) => set({ progressViewActive: active }),
+  setProgressViewActive: (active) =>
+    set(active
+      ? { progressViewActive: true, scheduledWorkViewActive: false, codeReviewViewActive: false }
+      : { progressViewActive: false }),
 
   scheduledWorkViewActive: false,
-  setScheduledWorkViewActive: (active) => set({ scheduledWorkViewActive: active }),
+  setScheduledWorkViewActive: (active) =>
+    set(active
+      ? { scheduledWorkViewActive: true, progressViewActive: false, codeReviewViewActive: false }
+      : { scheduledWorkViewActive: false }),
+
+  codeReviewViewActive: false,
+  setCodeReviewViewActive: (active) =>
+    set(active
+      ? { codeReviewViewActive: true, progressViewActive: false, scheduledWorkViewActive: false }
+      : { codeReviewViewActive: false }),
+
+  clearAppOverlays: () =>
+    set({ progressViewActive: false, scheduledWorkViewActive: false, codeReviewViewActive: false }),
+
+  codeReviewRequest: null,
+  openCodeReview: (prURL) =>
+    set((s) => ({
+      codeReviewViewActive: true,
+      progressViewActive: false,
+      scheduledWorkViewActive: false,
+      codeReviewRequest: prURL
+        ? { url: prURL, nonce: (s.codeReviewRequest?.nonce ?? 0) + 1 }
+        : s.codeReviewRequest,
+    })),
+  consumeCodeReviewRequest: () => set({ codeReviewRequest: null }),
 
   devtoolsVisible: false,
   setDevtoolsVisible: (visible) => set({ devtoolsVisible: visible }),

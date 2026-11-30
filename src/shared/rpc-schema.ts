@@ -47,7 +47,10 @@ import type {
 } from "./ipc-types";
 
 import type {
-  AssignedPR,
+  CodeReviewDetail,
+  CodeReviewLists,
+  CodeReviewMergeMethod,
+  CodeReviewReviewEvent,
   DiffScope,
   FileAIContext,
   FileChangeTimeline,
@@ -699,14 +702,56 @@ export interface BunRequests {
     };
   };
 
-  // Assigned PRs
-  getAssignedPRs: {
-    params: void;
-    response: AssignedPR[];
+  // Code Review view
+  getCodeReviewLists: {
+    params: { forceRefresh?: boolean };
+    response: CodeReviewLists;
   };
-  refreshAssignedPRs: {
-    params: void;
-    response: AssignedPR[];
+  getCodeReviewDetail: {
+    params: { owner: string; repo: string; number: number };
+    response: CodeReviewDetail | { error: string };
+  };
+  getCodeReviewDiff: {
+    params: { owner: string; repo: string; number: number };
+    response: { diff: string } | { error: string };
+  };
+  submitCodeReview: {
+    params: { owner: string; repo: string; number: number; event: CodeReviewReviewEvent; body: string };
+    response: { ok: true } | { ok: false; error: string };
+  };
+  mergeCodeReviewPR: {
+    /** `headOid` is the commit the user reviewed; GitHub refuses the merge if the head moved. */
+    params: { owner: string; repo: string; number: number; method: CodeReviewMergeMethod; headOid: string };
+    response: { ok: true } | { ok: false; error: string };
+  };
+  markCodeReviewPRReady: {
+    params: { owner: string; repo: string; number: number };
+    response: { ok: true } | { ok: false; error: string };
+  };
+  addCodeReviewReviewer: {
+    params: { owner: string; repo: string; number: number; login: string };
+    response: { ok: true } | { ok: false; error: string };
+  };
+  /**
+   * Launch a coding agent on a PR: in the workspace that has it checked out,
+   * or a fresh PR checkout workspace. An empty question asks for a review.
+   */
+  askAgentAboutPR: {
+    params: {
+      owner: string;
+      repo: string;
+      number: number;
+      agent: "claude" | "codex" | "pi" | "antigravity";
+      question: string;
+    };
+    response:
+      | { ok: true; workspacePath: string; agentId: string; warning?: string }
+      | { ok: false; error: string };
+  };
+  /** Check the PR out into its own workspace (or find the existing one). */
+  checkoutCodeReviewPR: {
+    params: { owner: string; repo: string; number: number };
+    response: { ok: true; workspacePath: string; warning?: string } | { ok: false; error: string };
   };
 
   // PR Feedback

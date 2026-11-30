@@ -858,6 +858,24 @@ export class WorkspaceManager {
 
   // --- Sidebar Info ---
 
+  /**
+   * The workspace's current branch (git) or bookmark (jj), asked of the VCS
+   * provider directly. Unlike getSidebarInfo this never answers from an
+   * empty cache, so callers that act on the result get a real answer.
+   */
+  async getBranchName(workspacePath: string): Promise<string | undefined> {
+    const workspace = this.findWorkspaceByPath(workspacePath);
+    if (!workspace) return undefined;
+    const repo = this.repos.find((r) => r.path === workspace.repoPath);
+    const provider = repo ? this.providers.get(repo.id) : undefined;
+    if (!provider) return undefined;
+    try {
+      return (await provider.bookmarkName(workspace)) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async getSidebarInfo(workspacePath: string): Promise<WorkspaceSidebarInfo> {
     const cached = this.sidebarInfoCache.get(workspacePath);
     if (cached) return cached;

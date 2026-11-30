@@ -6,7 +6,6 @@ import { createDefaultWorkspacePaneTree } from "../../models/default-pane";
 import { useStore } from "../../state/store";
 import { PaneTreeView } from "./PaneTreeView";
 import { WorkspaceToolbar } from "./WorkspaceToolbar";
-import { PRDashboard } from "../pr/PRDashboard";
 import { VCSView } from "../vcs/VCSView";
 import { SessionPanel } from "../session-panel/SessionPanel";
 import { initTerminalDispatch } from "../../state/terminal-dispatch";
@@ -110,17 +109,6 @@ export function WorkspaceDetail({ workspacePath, isVisible }: WorkspaceDetailPro
             workspacePath={workspacePath}
             isVisible={isTerminalVisible}
           />
-        </div>
-
-        {/* Dashboard mode — always rendered to preserve monitoring state */}
-        <div
-          className={`absolute inset-0 ${
-            viewMode === ViewMode.Dashboard
-              ? "opacity-100"
-              : "-z-10 opacity-0 pointer-events-none"
-          }`}
-        >
-          <PRDashboard />
         </div>
 
         {/* VCS mode — lazy-mounted on first visit, then kept alive (hidden via opacity)

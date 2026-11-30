@@ -395,12 +395,12 @@ function PRDetail({ ws }: { ws: WorkspaceProgressInfo }) {
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              navigateToWorkspace(ws.workspacePath, ViewMode.Dashboard);
+              useStore.getState().openCodeReview(ws.prURL);
             }}
             className="text-[11px] no-underline"
             style={{ color: "var(--ctp-green)" }}
           >
-            Yes — Dashboard →
+            Yes — Code Review →
           </a>
         ) : (
           <a
@@ -408,7 +408,7 @@ function PRDetail({ ws }: { ws: WorkspaceProgressInfo }) {
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              navigateToWorkspace(ws.workspacePath, ViewMode.Dashboard);
+              useStore.getState().openCodeReview(ws.prURL);
             }}
             className="text-[11px] no-underline"
             style={{ color: "var(--ctp-overlay1)" }}

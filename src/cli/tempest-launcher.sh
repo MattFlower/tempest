@@ -1,8 +1,9 @@
 #!/bin/sh
 # `tempest` launcher shipped inside Tempest.app at
-# Contents/Resources/app/bun/tempest. Homebrew symlinks it onto PATH (the
-# cask's `binary` stanza), so it locates the bundle relative to its own
-# resolved path and runs the bundled CLI on the bundled Bun runtime.
+# Contents/Resources/app/bun/tempest. The Homebrew cask's postflight puts a
+# shim on PATH that execs it. It locates the bundle relative to its own
+# resolved path (following symlinks) and runs the bundled CLI on the bundled
+# Bun runtime.
 #
 # Inside Tempest terminals the managed shim at ~/.config/tempest/bin/tempest
 # comes first on PATH and is used instead.

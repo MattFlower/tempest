@@ -136,12 +136,14 @@ jobs:
           git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${{ github.repository_owner }}/homebrew-recipes.git" homebrew-tap
           cd homebrew-tap
 
-          cat > Casks/tempest.rb << CASK
+          # Quoted heredoc: the cask's Ruby and shell text goes through
+          # verbatim; the @...@ placeholders are filled in with sed below.
+          cat > Casks/tempest.rb << 'CASK'
           cask "tempest" do
-            version "${VERSION}"
-            sha256 "${SHA256}"
+            version "@VERSION@"
+            sha256 "@SHA256@"
 
-            url "https://github.com/${{ github.repository }}/releases/download/v#{version}/Tempest.dmg"
+            url "https://github.com/@REPOSITORY@/releases/download/v#{version}/Tempest.dmg"
             name "Tempest"
             desc "macOS developer tool for AI-assisted coding"
             homepage "https://gotempest.net"
@@ -149,7 +151,41 @@ jobs:
             depends_on macos: ">= :ventura"
 
             app "Tempest.app"
-            binary "#{appdir}/Tempest.app/Contents/Resources/app/bun/tempest"
+
+            # Tempest.app ships as Electrobun's self-extracting launcher; the
+            # real bundle, including Contents/Resources/app/bun/tempest, only
+            # appears after the app's first launch. A `binary` stanza would
+            # fail at install time, so put a shim on PATH that runs the
+            # bundled launcher once it exists.
+            postflight do
+              shim = "#{HOMEBREW_PREFIX}/bin/tempest"
+              launcher = "#{appdir}/Tempest.app/Contents/Resources/app/bun/tempest"
+              ours = !File.exist?(shim) || File.symlink?(shim) ||
+                     File.read(shim).include?("Installed by the tempest Homebrew cask")
+              if ours
+                FileUtils.rm_f(shim)
+                File.write(shim, <<~SH)
+                  #!/bin/sh
+                  # Installed by the tempest Homebrew cask.
+                  launcher="#{launcher}"
+                  if [ ! -x "$launcher" ]; then
+                    echo "tempest: open Tempest.app once to finish installing the tempest CLI" >&2
+                    exit 1
+                  fi
+                  exec "$launcher" "$@"
+                SH
+                FileUtils.chmod(0755, shim)
+              else
+                opoo "#{shim} already exists and was not installed by this cask; leaving it alone"
+              end
+            end
+
+            uninstall_postflight do
+              shim = "#{HOMEBREW_PREFIX}/bin/tempest"
+              if File.file?(shim) && File.read(shim).include?("Installed by the tempest Homebrew cask")
+                FileUtils.rm_f(shim)
+              end
+            end
 
             zap trash: [
               "~/Library/Application Support/com.tempest.app",
@@ -158,6 +194,7 @@ jobs:
             ]
           end
           CASK
+          sed -i '' -e "s|@VERSION@|${VERSION}|" -e "s|@SHA256@|${SHA256}|" -e "s|@REPOSITORY@|${{ github.repository }}|" Casks/tempest.rb
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `brew install --cask tempest` no longer fails with "the symlink source '…/bun/tempest' is not there". The shipped `Tempest.app` is Electrobun's self-extracting launcher, so the bundled `tempest` launcher only exists after the app's first launch and the cask's `binary` stanza couldn't link it. The cask now installs a small `tempest` shim into Homebrew's `bin` that runs the bundled launcher (or asks you to open Tempest.app once first), and removes it on uninstall.
 ### Changed
 
 ### Removed

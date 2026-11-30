@@ -80,7 +80,23 @@ import { PRMonitor } from "./pr/pr-monitor";
 import { lookupPRUrl } from "./pr/pr-url-lookup";
 import { getPRDetail, getPRDetailCached, clearPRDetailCache, getWorkspaceMeta, setWorkspaceLastOpened, resolveWorkspaceCreatedAt, resolveSessionPlanPath } from "./pr/pr-detail";
 import { getDefaultTitleAndBody, openPR as openPRAction, updatePR as updatePRAction } from "./pr/pr-open";
-import { getAssignedPRs, refreshAssignedPRs } from "./pr/pr-assigned";
+import {
+  addCodeReviewReviewer,
+  buildAgentPrompt,
+  checkoutPRWorkspace,
+  getCodeReviewDetail,
+  getCodeReviewDiff,
+  getCodeReviewLists,
+  markCodeReviewPRReady,
+  mergeCodeReviewPR,
+  isAgentKind as isCodeReviewAgentKind,
+  memoizeFor,
+  repoSlugsFromVCS,
+  workspaceContainsCommit,
+  submitCodeReview,
+  type CheckoutDeps,
+  type LocalWorkspaceLookup,
+} from "./pr/code-review";
 import { startPRReview } from "./pr/pr-review-coordinator";
 import {
   getVCSStatus,
@@ -457,6 +473,22 @@ const controlService = new ControlService({
   persistTerminalRecord: (terminalId, record) => ptyManager.setTerminalMeta(terminalId, record),
 });
 const controlServer = new ControlHttpServer(controlService);
+
+// --- Code Review: map PRs to local repos / workspaces ---
+const codeReviewLookup: LocalWorkspaceLookup = {
+  getRepos: () => workspaceManager.getRepos(),
+  getWorkspaces: (repoId) => workspaceManager.getWorkspaces(repoId),
+  // Short-lived cache: clicking through PRs asks for every workspace's branch.
+  getBranch: memoizeFor(5_000, (workspacePath) => workspaceManager.getBranchName(workspacePath)),
+  getRepoSlugs: (repoPath) => repoSlugsFromVCS(repoPath),
+  containsCommit: (workspacePath, vcsType, oid) => workspaceContainsCommit(workspacePath, vcsType, oid),
+};
+
+const codeReviewCheckoutDeps: CheckoutDeps = {
+  getDetail: (owner, repo, number) => getCodeReviewDetail(codeReviewLookup, owner, repo, number),
+  startPRReview: (repoId, number) => startPRReview(workspaceManager, repoId, number),
+};
+
 controlInfoPath = controlServer.getInfoFilePath();
 ptyManager.setDefaultEnvProvider(() => ({
   TEMPEST_CONTROL_INFO: controlServer.getInfoFilePath(),
@@ -1991,12 +2023,70 @@ const rpc: any = (BrowserView.defineRPC as any)({
         return await startPRReview(workspaceManager, params.repoId, params.prNumber);
       },
 
-      // --- Assigned PRs ---
-      getAssignedPRs: async () => {
-        return await getAssignedPRs();
+      // --- Code Review view ---
+      getCodeReviewLists: async (params: any) => {
+        return await getCodeReviewLists(!!params?.forceRefresh);
       },
-      refreshAssignedPRs: async () => {
-        return await refreshAssignedPRs();
+      getCodeReviewDetail: async (params: any) => {
+        return await getCodeReviewDetail(codeReviewLookup, params.owner, params.repo, params.number);
+      },
+      getCodeReviewDiff: async (params: any) => {
+        return await getCodeReviewDiff(params.owner, params.repo, params.number);
+      },
+      submitCodeReview: async (params: any) => {
+        return await submitCodeReview(params.owner, params.repo, params.number, params.event, params.body ?? "");
+      },
+      mergeCodeReviewPR: async (params: any) => {
+        return await mergeCodeReviewPR(params.owner, params.repo, params.number, params.method, params.headOid);
+      },
+      markCodeReviewPRReady: async (params: any) => {
+        return await markCodeReviewPRReady(params.owner, params.repo, params.number);
+      },
+      addCodeReviewReviewer: async (params: any) => {
+        return await addCodeReviewReviewer(params.owner, params.repo, params.number, params.login);
+      },
+      checkoutCodeReviewPR: async (params: any) => {
+        const res = await checkoutPRWorkspace(codeReviewCheckoutDeps, params.owner, params.repo, params.number);
+        return res.ok ? { ok: true as const, workspacePath: res.workspacePath, warning: res.warning } : res;
+      },
+      askAgentAboutPR: async (params: any) => {
+        if (!isCodeReviewAgentKind(params.agent)) {
+          return { ok: false as const, error: "Unknown agent." };
+        }
+        const checkout = await checkoutPRWorkspace(codeReviewCheckoutDeps, params.owner, params.repo, params.number);
+        if (!checkout.ok) return checkout;
+        let agentId: string;
+        try {
+          const launched = await controlService.launchAgent({
+            agent: params.agent,
+            workspace: checkout.workspacePath,
+            prompt: buildAgentPrompt(
+              {
+                owner: params.owner,
+                repo: params.repo,
+                number: params.number,
+                url: `https://github.com/${params.owner}/${params.repo}/pull/${params.number}`,
+                title: checkout.title,
+                headRefOid: checkout.headRefOid,
+                upToDate: checkout.upToDate,
+              },
+              typeof params.question === "string" ? params.question : "",
+            ),
+            label: `PR #${params.number}`,
+            // The webview moves the user to the tab itself, and only if they
+            // are still on this PR when the (possibly slow) checkout finishes.
+            focus: false,
+          });
+          agentId = launched.id;
+        } catch (err: any) {
+          return { ok: false as const, error: err?.message ?? String(err) };
+        }
+        return {
+          ok: true as const,
+          workspacePath: checkout.workspacePath,
+          agentId,
+          warning: checkout.warning,
+        };
       },
 
       // --- PR Feedback (Feature 3) ---
@@ -2636,7 +2726,7 @@ ApplicationMenu.setApplicationMenu([
       { label: "Scheduled Work", action: "view-scheduled-work" },
       { label: "Terminal", action: "view-terminal", accelerator: "Cmd+1" },
       { label: "VCS", action: "view-vcs", accelerator: "Cmd+2" },
-      { label: "Dashboard", action: "view-dashboard", accelerator: "Cmd+3" },
+      { label: "Code Review", action: "view-code-review", accelerator: "Cmd+4" },
       { type: "separator" },
       { label: "Toggle Developer Tools", action: "toggle-devtools", accelerator: "Cmd+Alt+I" },
     ],

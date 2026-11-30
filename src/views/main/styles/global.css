@@ -134,3 +134,42 @@ button {
 /* Drag region for titlebar — Electrobun uses class-based detection,
    not CSS -webkit-app-region. Use .electrobun-webkit-app-region-drag
    and .electrobun-webkit-app-region-no-drag classes directly. */
+
+/* Code Review — rendered PR descriptions (components/code-review/PRMarkdown.tsx) */
+.cr-markdown { color: var(--ctp-text); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.cr-markdown > :first-child { margin-top: 0; }
+.cr-markdown h1, .cr-markdown h2, .cr-markdown h3, .cr-markdown h4 {
+  font-weight: 600; line-height: 1.3; margin: 1.4em 0 0.5em; text-shadow: none;
+}
+.cr-markdown h1 { font-size: 1.35em; }
+.cr-markdown h2 { font-size: 1.2em; }
+.cr-markdown h3 { font-size: 1.05em; }
+.cr-markdown h4 { font-size: 1em; color: var(--ctp-subtext1); }
+.cr-markdown p, .cr-markdown ul, .cr-markdown ol, .cr-markdown pre, .cr-markdown blockquote, .cr-markdown table { margin: 0 0 0.9em; }
+.cr-markdown ul, .cr-markdown ol { padding-left: 1.4em; }
+.cr-markdown ul { list-style: disc; }
+.cr-markdown ol { list-style: decimal; }
+.cr-markdown li { margin: 0.25em 0; }
+.cr-markdown li.task-item { list-style: none; margin-left: -1.2em; }
+.cr-markdown li.task-item input { margin-right: 0.4em; vertical-align: -1px; }
+.cr-markdown a { color: var(--ctp-text); text-decoration: underline; text-underline-offset: 2px; text-decoration-color: var(--ctp-overlay1); cursor: pointer; }
+.cr-markdown a:hover { color: var(--ctp-blue); text-decoration-color: var(--ctp-blue); }
+.cr-markdown code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86em;
+  background: var(--ctp-surface0); border-radius: 4px; padding: 0.1em 0.35em;
+}
+.cr-markdown pre { background: var(--ctp-mantle); border: 1px solid var(--ctp-surface0); border-radius: 6px; padding: 10px 12px; overflow-x: auto; }
+.cr-markdown pre code { background: none; padding: 0; font-size: 12.5px; }
+.cr-markdown blockquote { border-left: 3px solid var(--ctp-surface1); padding-left: 0.9em; color: var(--ctp-subtext0); }
+.cr-markdown hr { border: none; border-top: 1px solid var(--ctp-surface0); margin: 1.2em 0; }
+.cr-markdown table { border-collapse: collapse; display: block; overflow-x: auto; }
+.cr-markdown th, .cr-markdown td { border: 1px solid var(--ctp-surface0); padding: 4px 10px; }
+.cr-markdown th { background: var(--ctp-mantle); font-weight: 600; }
+.cr-markdown img { max-width: 100%; border-radius: 4px; }
+.cr-markdown .cr-image-link {
+  display: inline-flex; align-items: center; gap: 0.35em; padding: 0.05em 0.5em;
+  border: 1px solid var(--ctp-surface1); border-radius: 4px; font-size: 0.9em;
+  color: var(--ctp-subtext0); text-decoration: none;
+}
+.cr-markdown a.cr-image-link:hover { color: var(--ctp-blue); border-color: var(--ctp-blue); }
+.cr-markdown .cr-image-link-icon { font-size: 0.85em; }

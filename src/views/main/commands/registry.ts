@@ -83,41 +83,42 @@ function closeFocusedTab() {
 }
 
 function setViewModeForCurrentWorkspace(mode: ViewMode) {
-  const { selectedWorkspacePath, setViewMode, setProgressViewActive } = useStore.getState();
+  const { selectedWorkspacePath, setViewMode, clearAppOverlays } = useStore.getState();
   if (!selectedWorkspacePath) return;
-  setProgressViewActive(false);
+  clearAppOverlays();
   setViewMode(selectedWorkspacePath, mode);
 }
 
 // Toggle a workspace view mode on or off: hitting the shortcut for the currently-
 // active mode returns the workspace to Terminal, mirroring the ActivityBar icon
-// behavior. Progress overlay is cleared since it overrides the mode, and the
+// behavior. App-level views are cleared since they override the mode, and the
 // sidebar is closed so the Workspaces/Files icon deactivates — the five top
 // activity-bar icons behave as an exclusive radio group.
 function toggleViewModeForCurrentWorkspace(mode: ViewMode) {
   const state = useStore.getState();
-  const { selectedWorkspacePath, setViewMode, setProgressViewActive, progressViewActive, sidebarVisible, toggleSidebar } = state;
+  const { selectedWorkspacePath, setViewMode, sidebarVisible, toggleSidebar } = state;
   if (!selectedWorkspacePath) return;
   const current = state.workspaceViewMode[selectedWorkspacePath] ?? ViewMode.Terminal;
-  const alreadyActive = !progressViewActive && current === mode;
-  if (progressViewActive) setProgressViewActive(false);
+  const overlayActive = state.progressViewActive || state.scheduledWorkViewActive || state.codeReviewViewActive;
+  const alreadyActive = !overlayActive && current === mode;
+  state.clearAppOverlays();
   setViewMode(selectedWorkspacePath, alreadyActive ? ViewMode.Terminal : mode);
   if (!alreadyActive && sidebarVisible) toggleSidebar();
 }
 
-// Show a sidebar view. Clears Progress and resets viewMode to Terminal so the
-// Dashboard/VCS icons deactivate — the five top activity-bar icons behave as
+// Show a sidebar view. Clears the app-level views and resets viewMode to
+// Terminal so the VCS icon deactivates — the five top activity-bar icons behave as
 // an exclusive radio group. When either flag was set we force-show the chosen
 // view rather than letting activateSidebarView toggle the sidebar off.
 function showSidebarView(view: SidebarView) {
   const state = useStore.getState();
-  const { progressViewActive, scheduledWorkViewActive, selectedWorkspacePath, workspaceViewMode, setViewMode, setProgressViewActive, setScheduledWorkViewActive, setActiveSidebarView, sidebarVisible, toggleSidebar, activateSidebarView } = state;
+  const { progressViewActive, scheduledWorkViewActive, codeReviewViewActive, selectedWorkspacePath, workspaceViewMode, setViewMode, clearAppOverlays, setActiveSidebarView, sidebarVisible, toggleSidebar, activateSidebarView } = state;
   const currentMode = selectedWorkspacePath
     ? (workspaceViewMode[selectedWorkspacePath] ?? ViewMode.Terminal)
     : ViewMode.Terminal;
-  const forceShow = progressViewActive || scheduledWorkViewActive || (!!selectedWorkspacePath && currentMode !== ViewMode.Terminal);
-  if (progressViewActive) setProgressViewActive(false);
-  if (scheduledWorkViewActive) setScheduledWorkViewActive(false);
+  const overlayActive = progressViewActive || scheduledWorkViewActive || codeReviewViewActive;
+  const forceShow = overlayActive || (!!selectedWorkspacePath && currentMode !== ViewMode.Terminal);
+  if (overlayActive) clearAppOverlays();
   if (selectedWorkspacePath && currentMode !== ViewMode.Terminal) {
     setViewMode(selectedWorkspacePath, ViewMode.Terminal);
   }
@@ -216,10 +217,10 @@ export const COMMANDS: Command[] = [
   },
   {
     id: "pr-dashboard",
-    label: "PR Review Dashboard",
+    label: "Code Review Tab",
     category: "tabs",
     canOpenAsPane: true,
-    run: () => addTabToFocusedPane(PaneTabKind.PRDashboard, "PR Reviews"),
+    run: () => addTabToFocusedPane(PaneTabKind.PRDashboard, "Code Review"),
   },
   {
     id: "close-tab",
@@ -281,7 +282,7 @@ export const COMMANDS: Command[] = [
   },
 
   // View modes — keybindings match top-to-bottom order of the left activity bar:
-  //   ⌘1 Workspaces · ⌘2 Files · ⌘3 Progress · ⌘4 Dashboard · ⌘5 VCS.
+  //   ⌘1 Workspaces · ⌘2 Files · ⌘3 Progress · ⌘4 Code Review · ⌘5 VCS.
   // The Run-pane button deliberately has no default keybinding.
   {
     id: "sidebar.workspaces",
@@ -338,11 +339,15 @@ export const COMMANDS: Command[] = [
     },
   },
   {
+    // Id predates the rename from "Dashboard"; kept so custom keybindings survive.
     id: "dashboard-view",
-    label: "Toggle Dashboard View",
+    label: "Toggle Code Review View",
     category: "view",
     defaultKeybinding: "cmd+4",
-    run: () => toggleViewModeForCurrentWorkspace(ViewMode.Dashboard),
+    run: () => {
+      const store = useStore.getState();
+      store.setCodeReviewViewActive(!store.codeReviewViewActive);
+    },
   },
   {
     id: "vcs-view",
@@ -369,7 +374,7 @@ export const COMMANDS: Command[] = [
     id: "terminal-view",
     label: "Terminal View",
     category: "view",
-    // No default keybinding — Terminal is reachable by toggling off VCS / Dashboard
+    // No default keybinding — Terminal is reachable by toggling off VCS
     // or by switching sidebar views. This command remains available via the palette.
     run: () => setViewModeForCurrentWorkspace(ViewMode.Terminal),
   },

@@ -5,7 +5,28 @@
 
 import { Electroview } from "electrobun/view";
 import type { BunMessages, WebviewMessages } from "../../../shared/rpc-schema";
-import type { HistoryProviderId } from "../../../shared/ipc-types";
+import type {
+  CodeReviewDetail,
+  CodeReviewLists,
+  CodeReviewMergeMethod,
+  CodeReviewReviewEvent,
+  HistoryProviderId,
+} from "../../../shared/ipc-types";
+
+/** Identifies a pull request for the Code Review RPCs. */
+export interface CodeReviewRef {
+  owner: string;
+  repo: string;
+  number: number;
+}
+export type CodeReviewActionResult = { ok: true } | { ok: false; error: string };
+export type CodeReviewWorkspaceResult =
+  | { ok: true; workspacePath: string; warning?: string }
+  | { ok: false; error: string };
+export type CodeReviewAgentResult =
+  | { ok: true; workspacePath: string; agentId: string; warning?: string }
+  | { ok: false; error: string };
+type AgentKindName = "claude" | "codex" | "pi" | "antigravity";
 import { getAllTerminalInstances } from "./terminal-registry";
 import {
   TerminalOutputSequencer,
@@ -52,7 +73,7 @@ type ScheduledWorkChangedHandler = (data: WebviewMessages["scheduledWorkChanged"
 let terminalExitHandler: TerminalExitHandler | null = null;
 let hookEventHandler: HookEventHandler | null = null;
 const markdownFileChangedHandlers = new Set<MarkdownFileChangedHandler>();
-let prDraftsChangedHandler: PRDraftsChangedHandler | null = null;
+const prDraftsChangedHandlers = new Set<PRDraftsChangedHandler>();
 const scheduledWorkChangedHandlers = new Set<ScheduledWorkChangedHandler>();
 
 export function onTerminalExit(handler: TerminalExitHandler) {
@@ -68,12 +89,11 @@ export function onMarkdownFileChanged(handler: MarkdownFileChangedHandler): () =
   return () => { markdownFileChangedHandlers.delete(handler); };
 }
 
-export function onPRDraftsChanged(handler: PRDraftsChangedHandler) {
-  prDraftsChangedHandler = handler;
-}
-
-export function offPRDraftsChanged() {
-  prDraftsChangedHandler = null;
+export function onPRDraftsChanged(handler: PRDraftsChangedHandler): () => void {
+  prDraftsChangedHandlers.add(handler);
+  return () => {
+    prDraftsChangedHandlers.delete(handler);
+  };
 }
 
 export function onScheduledWorkChanged(handler: ScheduledWorkChangedHandler): () => void {
@@ -453,8 +473,8 @@ const rpc = (Electroview.defineRPC as any)({
         });
       },
       prDraftsChanged: (msg: any) => {
-        if (prDraftsChangedHandler) {
-          prDraftsChangedHandler(msg.workspacePath, msg.drafts);
+        for (const handler of prDraftsChangedHandlers) {
+          handler(msg.workspacePath, msg.drafts);
         }
       },
       scheduledWorkChanged: (msg: WebviewMessages["scheduledWorkChanged"]) => {
@@ -641,30 +661,22 @@ const rpc = (Electroview.defineRPC as any)({
               if (!store.sidebarVisible) store.toggleSidebar();
               break;
             case "view-progress":
-              store.setScheduledWorkViewActive(false);
               store.setProgressViewActive(!store.progressViewActive);
               break;
             case "view-scheduled-work":
-              store.setProgressViewActive(false);
               store.setScheduledWorkViewActive(!store.scheduledWorkViewActive);
               break;
+            case "view-code-review":
+              store.setCodeReviewViewActive(!store.codeReviewViewActive);
+              break;
             case "view-terminal":
-              if (store.progressViewActive) store.setProgressViewActive(false);
-              if (store.scheduledWorkViewActive) store.setScheduledWorkViewActive(false);
+              store.clearAppOverlays();
               if (store.selectedWorkspacePath) {
                 store.setViewMode(store.selectedWorkspacePath, ViewMode.Terminal);
               }
               break;
-            case "view-dashboard":
-              if (store.progressViewActive) store.setProgressViewActive(false);
-              if (store.scheduledWorkViewActive) store.setScheduledWorkViewActive(false);
-              if (store.selectedWorkspacePath) {
-                store.setViewMode(store.selectedWorkspacePath, ViewMode.Dashboard);
-              }
-              break;
             case "view-vcs":
-              if (store.progressViewActive) store.setProgressViewActive(false);
-              if (store.scheduledWorkViewActive) store.setScheduledWorkViewActive(false);
+              store.clearAppOverlays();
               if (store.selectedWorkspacePath) {
                 store.setViewMode(store.selectedWorkspacePath, ViewMode.VCS);
               }
@@ -1116,9 +1128,31 @@ export const api = {
   startPRReview: (repoId: string, prNumber: number) =>
     rpcRequest.startPRReview({ repoId, prNumber }),
 
-  // Assigned PRs
-  getAssignedPRs: () => rpcRequest.getAssignedPRs(),
-  refreshAssignedPRs: () => rpcRequest.refreshAssignedPRs(),
+  // Code Review view
+  getCodeReviewLists: (forceRefresh = false): Promise<CodeReviewLists> =>
+    rpcRequest.getCodeReviewLists({ forceRefresh }),
+  getCodeReviewDetail: (pr: CodeReviewRef): Promise<CodeReviewDetail | { error: string }> =>
+    rpcRequest.getCodeReviewDetail(pr),
+  getCodeReviewDiff: (pr: CodeReviewRef): Promise<{ diff: string } | { error: string }> =>
+    rpcRequest.getCodeReviewDiff(pr),
+  submitCodeReview: (pr: CodeReviewRef, event: CodeReviewReviewEvent, body: string): Promise<CodeReviewActionResult> =>
+    rpcRequest.submitCodeReview({ ...pr, event, body }),
+  mergeCodeReviewPR: (
+    pr: CodeReviewRef,
+    method: CodeReviewMergeMethod,
+    headOid: string,
+  ): Promise<CodeReviewActionResult> => rpcRequest.mergeCodeReviewPR({ ...pr, method, headOid }),
+  markCodeReviewPRReady: (pr: CodeReviewRef): Promise<CodeReviewActionResult> =>
+    rpcRequest.markCodeReviewPRReady(pr),
+  addCodeReviewReviewer: (pr: CodeReviewRef, login: string): Promise<CodeReviewActionResult> =>
+    rpcRequest.addCodeReviewReviewer({ ...pr, login }),
+  checkoutCodeReviewPR: (pr: CodeReviewRef): Promise<CodeReviewWorkspaceResult> =>
+    rpcRequest.checkoutCodeReviewPR(pr),
+  askAgentAboutPR: (
+    pr: CodeReviewRef,
+    agent: AgentKindName,
+    question: string,
+  ): Promise<CodeReviewAgentResult> => rpcRequest.askAgentAboutPR({ ...pr, agent, question }),
 
   // PR Feedback
   getPRMonitorStatus: (workspacePath: string) =>

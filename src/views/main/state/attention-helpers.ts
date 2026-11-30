@@ -22,13 +22,14 @@ export interface VisibilityInputs {
   maximizedPaneId: string | null;
   progressViewActive: boolean;
   scheduledWorkViewActive: boolean;
+  codeReviewViewActive: boolean;
 }
 
 /**
  * Compute all terminalIds currently visible on screen.
  * Supports split panes (multiple visible tabs at once) and respects maximized
- * panes, non-Terminal workspace view modes (Dashboard/VCS), and app-level
- * overlays (Progress, Scheduled Work).
+ * panes, non-Terminal workspace view modes (VCS), and app-level
+ * overlays (Progress, Scheduled Work, Code Review).
  */
 export function computeVisibleTerminalIds(inputs: VisibilityInputs): string[] {
   const {
@@ -38,9 +39,10 @@ export function computeVisibleTerminalIds(inputs: VisibilityInputs): string[] {
     maximizedPaneId,
     progressViewActive,
     scheduledWorkViewActive,
+    codeReviewViewActive,
   } = inputs;
 
-  if (!selectedWorkspacePath || progressViewActive || scheduledWorkViewActive) {
+  if (!selectedWorkspacePath || progressViewActive || scheduledWorkViewActive || codeReviewViewActive) {
     return [];
   }
   const viewMode = workspaceViewMode[selectedWorkspacePath] ?? ViewMode.Terminal;

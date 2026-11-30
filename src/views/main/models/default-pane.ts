@@ -64,9 +64,9 @@ export const DEFAULT_PANE_OPTIONS: readonly DefaultPaneOption[] = [
   },
   {
     kind: PaneTabKind.PRDashboard,
-    label: "PR Reviews",
-    description: "Open the pull request review dashboard.",
-    tabLabel: "PR Reviews",
+    label: "Code Review",
+    description: "Open the pull request code review view.",
+    tabLabel: "Code Review",
   },
   {
     kind: PaneTabKind.KeymapHelp,

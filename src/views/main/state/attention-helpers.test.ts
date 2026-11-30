@@ -33,6 +33,7 @@ describe("computeVisibleTerminalIds", () => {
       maximizedPaneId: null,
       progressViewActive: false,
       scheduledWorkViewActive: false,
+      codeReviewViewActive: false,
     });
     expect(visible.sort()).toEqual(["term-1", "term-3"]);
   });
@@ -46,6 +47,7 @@ describe("computeVisibleTerminalIds", () => {
       maximizedPaneId: paneA.id,
       progressViewActive: false,
       scheduledWorkViewActive: false,
+      codeReviewViewActive: false,
     });
     expect(visible).toEqual(["term-1"]);
   });
@@ -60,6 +62,7 @@ describe("computeVisibleTerminalIds", () => {
         maximizedPaneId: null,
         progressViewActive: false,
         scheduledWorkViewActive: false,
+        codeReviewViewActive: false,
       }),
     ).toEqual([]);
 
@@ -71,6 +74,7 @@ describe("computeVisibleTerminalIds", () => {
         maximizedPaneId: null,
         progressViewActive: true,
         scheduledWorkViewActive: false,
+        codeReviewViewActive: false,
       }),
     ).toEqual([]);
   });

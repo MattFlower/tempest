@@ -10,6 +10,7 @@ import { WorkspaceDetail } from "./components/layout";
 import { ViewModeBar } from "./components/layout/ViewModeBar";
 import { ProgressView } from "./components/progress/ProgressView";
 import { ScheduledWorkView } from "./components/scheduled-work/ScheduledWorkView";
+import { CodeReviewView } from "./components/code-review/CodeReviewView";
 import { OnboardingDialog } from "./components/onboarding/OnboardingDialog";
 import { SettingsDialog } from "./components/settings/SettingsDialog";
 import { Footer } from "./components/footer/Footer";
@@ -42,7 +43,14 @@ export function App() {
   const progressViewActive = useStore((s) => s.progressViewActive);
   const scheduledWorkViewActive = useStore((s) => s.scheduledWorkViewActive);
   const devtoolsVisible = useStore((s) => s.devtoolsVisible);
-  const appOverlayActive = progressViewActive || scheduledWorkViewActive;
+  const codeReviewViewActive = useStore((s) => s.codeReviewViewActive);
+  const appOverlayActive = progressViewActive || scheduledWorkViewActive || codeReviewViewActive;
+  // Code Review stays mounted after its first visit so the selected PR, its
+  // loaded diff and scroll position survive switching away and back.
+  const [hasOpenedCodeReview, setHasOpenedCodeReview] = useState(false);
+  useEffect(() => {
+    if (codeReviewViewActive) setHasOpenedCodeReview(true);
+  }, [codeReviewViewActive]);
 
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [configLoaded, setConfigLoaded] = useState(false);
@@ -143,6 +151,7 @@ export function App() {
         maximizedPaneId: restoredState.maximizedPaneId,
         progressViewActive: restoredState.progressViewActive,
         scheduledWorkViewActive: restoredState.scheduledWorkViewActive,
+        codeReviewViewActive: restoredState.codeReviewViewActive,
       });
       api.attentionVisibilityChanged({
         windowFocused: restoredState.windowFocused,
@@ -217,6 +226,7 @@ export function App() {
         maximizedPaneId: s.maximizedPaneId,
         progressViewActive: s.progressViewActive,
         scheduledWorkViewActive: s.scheduledWorkViewActive,
+        codeReviewViewActive: s.codeReviewViewActive,
       });
       const key = visibleIds.join(",");
       if (key === lastVisibilityKey) return;
@@ -247,7 +257,8 @@ export function App() {
         s.workspaceViewMode !== prev.workspaceViewMode ||
         s.maximizedPaneId !== prev.maximizedPaneId ||
         s.progressViewActive !== prev.progressViewActive ||
-        s.scheduledWorkViewActive !== prev.scheduledWorkViewActive
+        s.scheduledWorkViewActive !== prev.scheduledWorkViewActive ||
+        s.codeReviewViewActive !== prev.codeReviewViewActive
       ) {
         pushVisibility();
       }
@@ -326,7 +337,7 @@ export function App() {
       )}
 
       {/* Top bar — sidebar toggle on the left, HTTP server indicator on the right.
-          Workspace mode controls (Progress / Dashboard / VCS) live in the left
+          Workspace mode controls (Progress / Code Review / VCS) live in the left
           ActivityBar; see components/sidebar/ActivityBar.tsx. */}
       <ViewModeBar />
 
@@ -443,6 +454,15 @@ export function App() {
           {scheduledWorkViewActive && (
             <div className="absolute inset-0 flex">
               <ScheduledWorkView />
+            </div>
+          )}
+          {hasOpenedCodeReview && (
+            <div
+              className={`absolute inset-0 flex ${
+                codeReviewViewActive ? "opacity-100" : "-z-10 opacity-0 pointer-events-none"
+              }`}
+            >
+              <CodeReviewView isVisible={codeReviewViewActive} mode="overlay" />
             </div>
           )}
         </div>

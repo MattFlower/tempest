@@ -56,6 +56,10 @@ import type {
   GitOpResult,
   GitScopedFilesResult,
   OpenPRState,
+  SessionInsights,
+  SessionInsightsRequest,
+  SessionFileBaseline,
+  SessionFileBaselineRequest,
   PRDraftSummary,
   PRDetailInfo,
   WorkspaceProgressInfo,
@@ -632,6 +636,16 @@ export interface BunRequests {
   getAITimelineForFile: {
     params: { filePath: string; projectPath?: string };
     response: FileChangeTimeline | null;
+  };
+
+  // Session insights for the right toolbar
+  getSessionInsights: {
+    params: SessionInsightsRequest;
+    response: SessionInsights;
+  };
+  getSessionFileBaseline: {
+    params: SessionFileBaselineRequest;
+    response: SessionFileBaseline;
   };
 
   // Repo URL (GitHub)

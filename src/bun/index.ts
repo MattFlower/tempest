@@ -75,6 +75,7 @@ import { readFileForEditor, writeFileForEditor, resolveModulePath } from "./edit
 import { readImageFile } from "./editor/image-service";
 import { FindInFilesSearcher } from "./find-in-files/searcher";
 import { AIContextProvider } from "./ai-context/ai-context-provider";
+import { SessionInsightsService } from "./session-insights/session-insights-service";
 import { PRMonitor } from "./pr/pr-monitor";
 import { lookupPRUrl } from "./pr/pr-url-lookup";
 import { getPRDetail, getPRDetailCached, clearPRDetailCache, getWorkspaceMeta, setWorkspaceLastOpened, resolveWorkspaceCreatedAt, resolveSessionPlanPath } from "./pr/pr-detail";
@@ -344,6 +345,9 @@ historyAggregator.register(piHistoryStore);
 historyAggregator.register(codexHistoryStore);
 historyAggregator.register(antigravityHistoryStore);
 const aiContextProvider = new AIContextProvider(historyAggregator);
+const sessionInsightsService = new SessionInsightsService(historyAggregator, {
+  artifactFile: (kind, id) => (kind === "published" ? undefined : mcpServer.previewFileFor(kind, id)),
+});
 
 let workspaceManagerInitializePromise: Promise<void> | null = null;
 
@@ -1766,6 +1770,14 @@ const rpc: any = (BrowserView.defineRPC as any)({
       },
       getAITimelineForFile: async (params: any) => {
         return await aiContextProvider.timelineForFile(params.filePath, params.projectPath);
+      },
+
+      // --- Session insights (right toolbar) ---
+      getSessionInsights: async (params: any) => {
+        return await sessionInsightsService.getInsights(params);
+      },
+      getSessionFileBaseline: async (params: any) => {
+        return await sessionInsightsService.getFileBaseline(params);
       },
 
       // --- PR URL Lookup ---

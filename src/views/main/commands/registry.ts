@@ -298,6 +298,13 @@ export const COMMANDS: Command[] = [
     run: () => showSidebarView("files"),
   },
   {
+    id: "session-panel.toggle",
+    label: "Toggle Session Panel",
+    category: "view",
+    defaultKeybinding: "cmd+alt+b",
+    run: () => useStore.getState().toggleSessionPanel(),
+  },
+  {
     id: "sidebar.attention",
     label: "Show Attention List",
     category: "view",

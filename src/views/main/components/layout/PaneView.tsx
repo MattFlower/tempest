@@ -114,6 +114,7 @@ function TabContent({ tab, paneId, isFocused, isVisible, workspacePath }: { tab:
           isFocused={isFocused}
           isVisible={isVisible}
           onCloseRequest={handleCloseRequest}
+          sessionChanges={tab.sessionChanges}
         />
       );
     default:

@@ -8,6 +8,7 @@ import { PaneTreeView } from "./PaneTreeView";
 import { WorkspaceToolbar } from "./WorkspaceToolbar";
 import { PRDashboard } from "../pr/PRDashboard";
 import { VCSView } from "../vcs/VCSView";
+import { SessionPanel } from "../session-panel/SessionPanel";
 import { initTerminalDispatch } from "../../state/terminal-dispatch";
 
 // Normalize: if root is a leaf, wrap it in a single-child split.
@@ -34,6 +35,7 @@ export function WorkspaceDetail({ workspacePath, isVisible }: WorkspaceDetailPro
   const viewMode = useStore(
     (s) => s.workspaceViewMode[workspacePath] ?? ViewMode.Terminal,
   );
+  const sessionPanelVisible = useStore((s) => s.sessionPanelVisible);
 
   // Tracks whether the user has ever entered VCS mode during this component's lifetime.
   // Used to lazy-mount VCSView on first visit and keep it mounted thereafter so its
@@ -93,7 +95,8 @@ export function WorkspaceDetail({ workspacePath, isVisible }: WorkspaceDetailPro
       {/* ZStack keeps terminal views alive across view mode switches.
           CRITICAL: Never unmount the terminal — use opacity to hide it.
           Same pattern as PaneView tab switching and App workspace switching. */}
-      <div className="relative flex-1 min-h-0">
+      <div className="flex flex-1 min-h-0">
+      <div className="relative flex-1 min-w-0 min-h-0">
         {/* Terminal mode — always rendered, hidden with opacity */}
         <div
           className={`absolute inset-0 ${
@@ -134,6 +137,13 @@ export function WorkspaceDetail({ workspacePath, isVisible }: WorkspaceDetailPro
         >
           {hasEnteredVCS && <VCSView />}
         </div>
+      </div>
+
+      {/* Session panel — right of the panes, in every view mode. Unmounted
+          when hidden; it holds no terminal state. */}
+      {sessionPanelVisible && (
+        <SessionPanel workspacePath={workspacePath} isVisible={isVisible} />
+      )}
       </div>
     </div>
   );

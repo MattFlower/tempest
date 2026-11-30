@@ -156,6 +156,9 @@ import { addTab } from "../../state/actions";
 import { api } from "../../state/rpc-client";
 import { useStore } from "../../state/store";
 import { ImportLinkProvider } from "./import-link-provider";
+import { baselineLabel, useSessionChangeMarkers, type SessionChangesRef } from "./session-change-markers";
+import { summarizeChanges } from "./line-changes";
+import { MonacoDiffViewer } from "../vcs/MonacoDiffViewer";
 import {
 	JSONNET_LANGUAGE_ID,
 	jsonnetLanguageConfiguration,
@@ -351,6 +354,8 @@ interface MonacoEditorPaneProps {
 	lineNumber?: number;
 	isFocused: boolean;
 	onCloseRequest?: () => void;
+	/** Mark the lines this coding-agent session changed (opened from the session panel). */
+	sessionChanges?: SessionChangesRef;
 }
 
 function displayPathForHeader(
@@ -378,6 +383,7 @@ export function MonacoEditorPane({
 	lineNumber,
 	isFocused,
 	onCloseRequest,
+	sessionChanges,
 }: MonacoEditorPaneProps) {
 	const themeMode = useStore((s) => s.config?.theme ?? "dark");
 	const monacoThemeName =
@@ -413,6 +419,18 @@ export function MonacoEditorPane({
 	const lspContextDisposeRef = useRef<(() => void) | null>(null);
 
 	const vimEnabled = useStore((s) => s.config?.monacoVimMode ?? false);
+
+	const sessionMarkers = useSessionChangeMarkers({
+		sessionChanges,
+		filePath,
+		language,
+		editorReady,
+		editorRef,
+		monacoRef: monacoNsRef,
+		revealFirst: lineNumber === undefined,
+	});
+	/** Baseline-vs-buffer diff shown over the editor; the editor stays mounted underneath. */
+	const [diffView, setDiffView] = useState<{ modified: string; mode: "unified" | "side-by-side" } | null>(null);
 	const headerPath = useMemo(
 		() => displayPathForHeader(filePath, workspacePath),
 		[filePath, workspacePath],
@@ -1051,6 +1069,22 @@ export function MonacoEditorPane({
 						/>
 					)}
 				</span>
+				{sessionChanges && (
+					<SessionChangesControls
+						markers={sessionMarkers}
+						diffOpen={diffView !== null}
+						onToggleDiff={() =>
+							setDiffView((v) =>
+								v
+									? null
+									: {
+											modified: editorRef.current?.getModel()?.getValue() ?? currentContentRef.current,
+											mode: "unified",
+										},
+							)
+						}
+					/>
+				)}
 				{isSaving && (
 					<span style={{ color: "var(--ctp-overlay0)" }}>Saving...</span>
 				)}
@@ -1071,7 +1105,38 @@ export function MonacoEditorPane({
           we send in textDocument/didOpen, so the LSP server has no document
           at the URI our hover/definition providers query. We pass an
           explicit `file://` URI so model.uri.toString() equals the LSP URI. */}
-			<div className="flex-1 min-h-0">
+			<div className="relative flex-1 min-h-0">
+				{diffView && sessionMarkers.baseline?.content != null && (
+					<div className="absolute inset-0 z-10 flex flex-col" style={{ backgroundColor: "var(--ctp-base)" }}>
+						<div
+							className="flex items-center gap-2 h-7 px-3 text-[11px] shrink-0"
+							style={{ borderBottom: "1px solid var(--ctp-surface0)", color: "var(--ctp-subtext0)" }}
+						>
+							<span className="flex-1 truncate">
+								{baselineLabel(sessionMarkers.baseline.source)} → current buffer (read-only)
+							</span>
+							<HeaderButton
+								onClick={() =>
+									setDiffView((v) =>
+										v ? { ...v, mode: v.mode === "unified" ? "side-by-side" : "unified" } : v,
+									)
+								}
+							>
+								{diffView.mode === "unified" ? "Side by side" : "Inline"}
+							</HeaderButton>
+							<HeaderButton onClick={() => setDiffView(null)}>Back to editor</HeaderButton>
+						</div>
+						<div className="flex-1 min-h-0">
+							<MonacoDiffViewer
+								originalContent={sessionMarkers.baseline.content}
+								modifiedContent={diffView.modified}
+								language={language}
+								filePath={filePath}
+								displayMode={diffView.mode}
+							/>
+						</div>
+					</div>
+				)}
 				<Editor
 					path={`file://${filePath}`}
 					defaultValue={content}
@@ -1083,6 +1148,7 @@ export function MonacoEditorPane({
 						fontSize: 13,
 						fontFamily: "'JetBrains Mono', 'SF Mono', 'Menlo', monospace",
 						minimap: { enabled: false },
+						glyphMargin: !!sessionChanges,
 						scrollBeyondLastLine: false,
 						renderLineHighlight: "line",
 						padding: { top: 8 },
@@ -1106,5 +1172,73 @@ export function MonacoEditorPane({
 				/>
 			)}
 		</div>
+	);
+}
+
+function HeaderButton({ children, onClick, title, disabled }: {
+	children: React.ReactNode;
+	onClick: () => void;
+	title?: string;
+	disabled?: boolean;
+}) {
+	return (
+		<button
+			type="button"
+			onClick={onClick}
+			title={title}
+			disabled={disabled}
+			className="px-1.5 py-0.5 rounded text-[11px] transition-colors hover:bg-[var(--ctp-surface0)] disabled:opacity-40 disabled:hover:bg-transparent"
+			style={{ color: "var(--ctp-subtext1)" }}
+		>
+			{children}
+		</button>
+	);
+}
+
+/** Header chip for session-change mode: counts, previous/next change, diff toggle. */
+function SessionChangesControls({ markers, diffOpen, onToggleDiff }: {
+	markers: ReturnType<typeof useSessionChangeMarkers>;
+	diffOpen: boolean;
+	onToggleDiff: () => void;
+}) {
+	const { baseline, changes, goToChange } = markers;
+	if (!baseline) {
+		return <span style={{ color: "var(--ctp-overlay0)" }}>Finding session changes…</span>;
+	}
+	if (baseline.content === null) {
+		return (
+			<span style={{ color: "var(--ctp-overlay0)" }} title="This file has no earlier version to compare with (not in the session's history or in version control).">
+				No earlier version
+			</span>
+		);
+	}
+	const { added, removed } = summarizeChanges(changes);
+	const label = baselineLabel(baseline.source);
+	return (
+		<span className="flex items-center gap-1 shrink-0">
+			<span
+				className="font-mono text-[11px]"
+				title={`Changes compared with: ${label.toLowerCase()}`}
+			>
+				{changes.length === 0 ? (
+					<span style={{ color: "var(--ctp-overlay0)" }}>No changes</span>
+				) : (
+					<>
+						<span style={{ color: "var(--ctp-green)" }}>+{added}</span>{" "}
+						<span style={{ color: "var(--ctp-red)" }}>−{removed}</span>
+					</>
+				)}
+			</span>
+			{baseline.source === "commit" && (
+				<span className="text-[10px]" style={{ color: "var(--ctp-overlay0)" }} title="The session's own starting point wasn't available, so this compares with the last commit.">
+					vs commit
+				</span>
+			)}
+			<HeaderButton onClick={() => goToChange(-1)} title="Previous change" disabled={changes.length === 0}>↑</HeaderButton>
+			<HeaderButton onClick={() => goToChange(1)} title="Next change" disabled={changes.length === 0}>↓</HeaderButton>
+			<HeaderButton onClick={onToggleDiff} title="Compare with the earlier version">
+				{diffOpen ? "Hide diff" : "Diff"}
+			</HeaderButton>
+		</span>
 	);
 }
